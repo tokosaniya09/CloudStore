@@ -63,17 +63,12 @@ class DatabaseStore {
 
   public async init() {
     if (this.initialized) return;
-    try {
-      await this.syncFromFirestore();
-      this.initialized = true;
-      console.log('DatabaseStore successfully initialized with Firestore persistent backend.');
-    } catch (err) {
-      console.error('Failed to sync from Firestore, falling back to local state:', err);
-    }
+    await this.syncFromFirestore();
+    this.initialized = true;
+    console.log('DatabaseStore successfully initialized with Firestore persistent backend.');
   }
 
   private async syncFromFirestore() {
-    try {
       // 1. Fetch Users
       const usersSnap = await getDocs(collection(firestoreDb, 'users'));
       if (!usersSnap.empty) {
@@ -152,9 +147,6 @@ class DatabaseStore {
         console.log('Firestore is empty. Seeding initial enterprise dataset into Firestore...');
         await this.seedToFirestore();
       }
-    } catch (err) {
-      console.error('Error in syncFromFirestore:', err);
-    }
   }
 
   private async seedToFirestore() {
@@ -201,7 +193,7 @@ class DatabaseStore {
     organization: Organization;
     membership: OrganizationMember;
   }> {
-    if (!firebaseUser.email) throw new Error('FIREBASE_EMAIL_REQUIRED');
+    if (!firebaseUser.email || !firebaseUser.emailVerified) throw new Error('FIREBASE_EMAIL_NOT_VERIFIED');
 
     const uid = firebaseUser.uid;
     const now = new Date().toISOString();

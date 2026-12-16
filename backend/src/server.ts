@@ -69,7 +69,7 @@ async function startServer() {
   app.post('/api/v1/auth/provision', async (req, res) => {
     try {
       const firebaseUser = await adminAuth.getUser(req.authenticatedUser!.uid);
-      if (!firebaseUser.email) {
+      if (!firebaseUser.email || !firebaseUser.emailVerified) {
         return res.status(400).json({ error: 'A verified Firebase email is required to create a CloudStore profile.' });
       }
       const result = await db.provisionFirebaseUser(firebaseUser);
@@ -82,7 +82,7 @@ async function startServer() {
       if (err instanceof Error && err.message === 'PROVISIONING_STATE_CONFLICT') {
         return res.status(409).json({ error: 'Existing CloudStore provisioning records are incomplete or inconsistent.' });
       }
-      if (err instanceof Error && err.message === 'FIREBASE_EMAIL_REQUIRED') {
+      if (err instanceof Error && err.message === 'FIREBASE_EMAIL_NOT_VERIFIED') {
         return res.status(400).json({ error: 'A verified Firebase email is required to create a CloudStore profile.' });
       }
       console.error('Firebase user provisioning failed:', err);
