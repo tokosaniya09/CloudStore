@@ -34,7 +34,6 @@ export class AuthService {
     const user: User = {
       id: userId,
       email,
-      passwordHash: 'hashed_password_' + userId,
       firstName,
       lastName,
       systemRole,

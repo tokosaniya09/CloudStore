@@ -12,9 +12,10 @@
         "systemRole": { "type": "string", "enum": ["ADMIN", "ORGANIZATION_ADMIN", "USER"] },
         "isActive": { "type": "boolean" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "personalOrganizationId": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "email", "firstName", "lastName", "systemRole"]
+      "required": ["id", "email", "firstName", "lastName", "systemRole", "isActive", "createdAt", "updatedAt", "personalOrganizationId"]
     },
     "Organization": {
       "title": "Organization",
@@ -27,7 +28,8 @@
         "storageQuotaBytes": { "type": "number" },
         "storageUsedBytes": { "type": "number" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "isPersonal": { "type": "boolean" }
       },
       "required": ["id", "name", "ownerId"]
     },

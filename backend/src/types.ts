@@ -6,13 +6,13 @@ export type GranteeType = 'USER' | 'ORGANIZATION';
 export interface User {
   id: string;
   email: string;
-  passwordHash: string;
   firstName: string;
   lastName: string;
   systemRole: SystemRole;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
+  personalOrganizationId?: string;
 }
 
 export interface Organization {
@@ -23,6 +23,7 @@ export interface Organization {
   storageUsedBytes: number;
   createdAt: string;
   updatedAt: string;
+  isPersonal?: boolean;
 }
 
 export interface OrganizationMember {

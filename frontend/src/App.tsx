@@ -62,15 +62,17 @@ export default function App() {
 
       setShowAuthModal(false);
       try {
-        const profile = await apiClient.getMe();
+        const provisioned = await apiClient.provisionCurrentUser(firebaseUser.uid);
         if (!isCurrent()) return;
+        const profile = provisioned.user;
         setActiveUser(profile);
 
         try {
           const orgList = await apiClient.getOrgs();
           if (!isCurrent()) return;
           setOrgs(orgList);
-          const userOrg = orgList.find((org) => org.ownerId === profile.id) || orgList[0];
+          const userOrg = orgList.find((org) => org.id === profile.personalOrganizationId)
+            || orgList.find((org) => org.ownerId === profile.id) || orgList[0];
           if (userOrg) setActiveOrgId(userOrg.id);
         } catch (error) {
           console.error('Failed loading organizations:', error);
@@ -78,11 +80,13 @@ export default function App() {
       } catch (error) {
         if (!isCurrent()) return;
         setActiveUser(null);
-        setProfileError(error instanceof ApiRequestError && error.status === 404
-          ? 'Firebase sign-in succeeded, but this account does not have a CloudStore profile yet. Profile provisioning is not available in this phase.'
-          : error instanceof Error
-            ? `Could not load your CloudStore profile: ${error.message}`
-            : 'Could not load your CloudStore profile. Please try again.');
+        setProfileError(error instanceof ApiRequestError && error.status === 409
+          ? `CloudStore provisioning found inconsistent account records: ${error.message}`
+          : error instanceof ApiRequestError && error.status === 400
+            ? `CloudStore could not provision this Firebase account: ${error.message}`
+            : error instanceof Error
+              ? `CloudStore provisioning failed: ${error.message}`
+              : 'CloudStore provisioning failed. Please try again.');
       } finally {
         if (isCurrent()) setAuthLoading(false);
       }

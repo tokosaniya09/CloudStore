@@ -22,6 +22,8 @@ import {
   AuditLog,
   NotificationItem,
 } from './types.js';
+import { adminFirestore } from './lib/firebase-admin.ts';
+import type { UserRecord } from 'firebase-admin/auth';
 
 // Mute SDK-internal stream disconnect/reconnect trace messages
 setLogLevel('error');
@@ -91,6 +93,10 @@ class DatabaseStore {
           this.organizations.set(o.id, o);
         });
       }
+
+      // 2a. Memberships are persisted separately from organization documents.
+      const membersSnap = await getDocs(collection(firestoreDb, 'organizationMembers'));
+      this.organizationMembers = membersSnap.docs.map((d) => d.data() as OrganizationMember);
 
       // 3. Fetch Folders
       const foldersSnap = await getDocs(collection(firestoreDb, 'folders'));
@@ -187,6 +193,90 @@ class DatabaseStore {
     } catch (err) {
       console.error('Error saving user to Firestore:', err);
     }
+  }
+
+  public async provisionFirebaseUser(firebaseUser: UserRecord): Promise<{
+    created: boolean;
+    user: User;
+    organization: Organization;
+    membership: OrganizationMember;
+  }> {
+    if (!firebaseUser.email) throw new Error('FIREBASE_EMAIL_REQUIRED');
+
+    const uid = firebaseUser.uid;
+    const now = new Date().toISOString();
+    const generatedOrgId = adminFirestore.collection('organizations').doc().id;
+    const membershipId = (organizationId: string) => `${organizationId}_${uid}`;
+    const name = firebaseUser.displayName?.trim() || 'Firebase User';
+    const nameParts = name.split(/\s+/);
+    const firstName = nameParts.shift() || 'Firebase';
+    const lastName = nameParts.join(' ');
+    const userRef = adminFirestore.collection('users').doc(uid);
+    const candidateOrgRef = adminFirestore.collection('organizations').doc(generatedOrgId);
+
+    const result = await adminFirestore.runTransaction(async (transaction) => {
+      const userSnapshot = await transaction.get(userRef);
+      if (userSnapshot.exists) {
+        const user = userSnapshot.data() as User;
+        const orgId = user.personalOrganizationId;
+        if (!orgId) throw new Error('PROVISIONING_STATE_CONFLICT');
+        const organizationRef = adminFirestore.collection('organizations').doc(orgId);
+        const memberRef = adminFirestore.collection('organizationMembers').doc(membershipId(orgId));
+        const [organizationSnapshot, membershipSnapshot] = await Promise.all([
+          transaction.get(organizationRef), transaction.get(memberRef),
+        ]);
+        const organization = organizationSnapshot.data() as Organization | undefined;
+        const membership = membershipSnapshot.data() as OrganizationMember | undefined;
+        if (!organizationSnapshot.exists || !membershipSnapshot.exists || !organization || !membership
+          || organization.id !== orgId || organization.ownerId !== uid
+          || membership.organizationId !== orgId || membership.userId !== uid || membership.orgRole !== 'OWNER') {
+          throw new Error('PROVISIONING_STATE_CONFLICT');
+        }
+        return { created: false, user, organization, membership };
+      }
+
+      const user: User = {
+        id: uid,
+        email: firebaseUser.email,
+        firstName,
+        lastName,
+        systemRole: 'USER',
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+        personalOrganizationId: generatedOrgId,
+      };
+      const organization: Organization = {
+        id: generatedOrgId,
+        name: `${firstName}'s Drive Workspace`,
+        ownerId: uid,
+        storageQuotaBytes: 10 * 1024 * 1024 * 1024,
+        storageUsedBytes: 0,
+        createdAt: now,
+        updatedAt: now,
+        isPersonal: true,
+      };
+      const membership: OrganizationMember = {
+        organizationId: generatedOrgId,
+        userId: uid,
+        orgRole: 'OWNER',
+        joinedAt: now,
+      };
+      const memberRef = adminFirestore.collection('organizationMembers').doc(membershipId(generatedOrgId));
+      transaction.create(userRef, user);
+      transaction.create(candidateOrgRef, organization);
+      transaction.create(memberRef, membership);
+      return { created: true, user, organization, membership };
+    });
+
+    // Keep process-local state unchanged unless Firestore committed successfully.
+    this.users.set(result.user.id, result.user);
+    this.organizations.set(result.organization.id, result.organization);
+    const memberIndex = this.organizationMembers.findIndex((member) =>
+      member.organizationId === result.membership.organizationId && member.userId === result.membership.userId);
+    if (memberIndex < 0) this.organizationMembers.push(result.membership);
+    else this.organizationMembers[memberIndex] = result.membership;
+    return result;
   }
 
   public async saveOrg(org: Organization) {

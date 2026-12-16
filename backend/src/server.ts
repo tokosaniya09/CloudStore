@@ -12,6 +12,7 @@ import { auditService } from './services/audit.service.ts';
 import { redisCache } from './services/redis.service.ts';
 import { db } from './db.js';
 import { requireFirebaseAuth } from './middleware/auth.middleware.ts';
+import { adminAuth } from './lib/firebase-admin.ts';
 
 async function startServer() {
   await db.init();
@@ -63,6 +64,30 @@ async function startServer() {
     res.status(410).json({
       error: 'Firebase Authentication handles sign-in. CloudStore profile provisioning is not available yet.',
     });
+  });
+
+  app.post('/api/v1/auth/provision', async (req, res) => {
+    try {
+      const firebaseUser = await adminAuth.getUser(req.authenticatedUser!.uid);
+      if (!firebaseUser.email) {
+        return res.status(400).json({ error: 'A verified Firebase email is required to create a CloudStore profile.' });
+      }
+      const result = await db.provisionFirebaseUser(firebaseUser);
+      return res.status(result.created ? 201 : 200).json({
+        user: result.user,
+        organization: result.organization,
+        membership: result.membership,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'PROVISIONING_STATE_CONFLICT') {
+        return res.status(409).json({ error: 'Existing CloudStore provisioning records are incomplete or inconsistent.' });
+      }
+      if (err instanceof Error && err.message === 'FIREBASE_EMAIL_REQUIRED') {
+        return res.status(400).json({ error: 'A verified Firebase email is required to create a CloudStore profile.' });
+      }
+      console.error('Firebase user provisioning failed:', err);
+      return res.status(500).json({ error: 'Could not provision your CloudStore profile.' });
+    }
   });
 
   app.get('/api/v1/auth/me', (req, res) => {

@@ -6,6 +6,9 @@ import { getFirestore } from 'firebase-admin/firestore';
 import firebaseConfig from '../../../firebase-applet-config.json' with { type: 'json' };
 
 const projectId = process.env.FIREBASE_PROJECT_ID || firebaseConfig.projectId;
+if (projectId !== firebaseConfig.projectId) {
+  throw new Error('FIREBASE_PROJECT_ID must match firebase-applet-config.json so Firebase Admin and the application database use the same project.');
+}
 const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
 const privateKey = process.env.FIREBASE_PRIVATE_KEY;
 

@@ -6,6 +6,8 @@ export interface User {
   systemRole: 'USER' | 'ADMIN' | 'ORGANIZATION_ADMIN';
   isActive: boolean;
   createdAt: string;
+  updatedAt?: string;
+  personalOrganizationId?: string;
 }
 
 export interface Organization {
@@ -16,6 +18,7 @@ export interface Organization {
   storageUsedBytes: number;
   createdAt: string;
   updatedAt: string;
+  isPersonal?: boolean;
 }
 
 export interface OrganizationMember {

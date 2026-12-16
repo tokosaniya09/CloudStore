@@ -16,6 +16,7 @@ import { signOut } from 'firebase/auth';
 const BASE_URL = '/api/v1';
 
 export class ApiClient {
+  private provisioningRequests = new Map<string, Promise<{ user: User; organization: Organization; membership: OrganizationMember }>>();
   private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
     const headers = new Headers(options.headers);
     if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
@@ -52,6 +53,17 @@ export class ApiClient {
   // Current CloudStore profile (keyed by the authenticated Firebase UID)
   public getMe(): Promise<User> {
     return this.request<User>('/auth/me');
+  }
+
+  public provisionCurrentUser(uid: string): Promise<{ user: User; organization: Organization; membership: OrganizationMember }> {
+    const pending = this.provisioningRequests.get(uid);
+    if (pending) return pending;
+    const request = this.request<{ user: User; organization: Organization; membership: OrganizationMember }>('/auth/provision', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }).finally(() => this.provisioningRequests.delete(uid));
+    this.provisioningRequests.set(uid, request);
+    return request;
   }
 
   // Organizations
