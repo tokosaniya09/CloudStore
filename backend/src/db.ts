@@ -150,7 +150,6 @@ class DatabaseStore {
   }
 
   private async seedToFirestore() {
-    try {
       for (const u of this.users.values()) {
         await setDoc(doc(firestoreDb, 'users', u.id), u);
       }
@@ -173,9 +172,6 @@ class DatabaseStore {
         await setDoc(doc(firestoreDb, 'notifications', n.id), n);
       }
       console.log('Successfully seeded enterprise dataset to Firestore.');
-    } catch (err) {
-      console.error('Error seeding to Firestore:', err);
-    }
   }
 
   public async saveUser(user: User) {

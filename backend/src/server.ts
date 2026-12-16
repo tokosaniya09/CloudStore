@@ -636,4 +636,7 @@ startxref
   });
 }
 
-startServer();
+startServer().catch((error) => {
+  console.error('CloudStore server startup failed:', error);
+  process.exit(1);
+});
