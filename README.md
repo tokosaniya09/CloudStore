@@ -188,9 +188,3 @@ mvn test
 The automated workflow triggers on push/pull requests to `main` and performs:
 1. **Parallel Matrix Build**: Builds and runs unit tests for `file-service`, `auth-service`, and `audit-service` using JDK 21.
 2. **Containerization & Registry Push**: Builds multi-stage Docker images and pushes them to GitHub Container Registry (`ghcr.io`).
-
----
-
-## 📄 License
-
-This project is licensed under the [MIT License](LICENSE).
