@@ -10,31 +10,27 @@ import {
   PublicShare,
   AnalyticsSummary,
 } from '../types/index.ts';
+import { auth } from '../lib/firebase.ts';
+import { signOut } from 'firebase/auth';
 
 const BASE_URL = '/api/v1';
 
 export class ApiClient {
-  private activeUserId: string = localStorage.getItem('cloudstore_active_user_id') || '';
-
-  public setActiveUser(userId: string) {
-    this.activeUserId = userId;
-    if (userId) {
-      localStorage.setItem('cloudstore_active_user_id', userId);
-    } else {
-      localStorage.removeItem('cloudstore_active_user_id');
-    }
-  }
-
-  public getActiveUser(): string {
-    return this.activeUserId;
-  }
-
   private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
-    const headers = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer jwt_access_${this.activeUserId}_${Date.now()}`,
-      ...(options.headers || {}),
-    };
+    const headers = new Headers(options.headers);
+    if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+
+    const firebaseUser = auth.currentUser;
+    if (firebaseUser) {
+      try {
+        headers.set('Authorization', `Bearer ${await firebaseUser.getIdToken()}`);
+      } catch {
+        await signOut(auth).catch(() => {});
+        throw new Error('Your Firebase session could not be refreshed. Please sign in again.');
+      }
+    } else {
+      headers.delete('Authorization');
+    }
 
     const res = await fetch(`${BASE_URL}${path}`, {
       ...options,
@@ -43,37 +39,19 @@ export class ApiClient {
 
     if (!res.ok) {
       const errorData = await res.json().catch(() => ({ error: 'HTTP Request Failed' }));
-      throw new Error(errorData.error || `Request failed with status ${res.status}`);
+      if (res.status === 401 && firebaseUser) {
+        await signOut(auth).catch(() => {});
+        throw new ApiRequestError('Your session is no longer valid. Please sign in again.', res.status);
+      }
+      throw new ApiRequestError(errorData.error || `Request failed with status ${res.status}`, res.status);
     }
 
     return res.json();
   }
 
-  // Users & Auth
-  public getUsers(): Promise<User[]> {
-    return this.request<User[]>('/auth/users');
-  }
-
+  // Current CloudStore profile (keyed by the authenticated Firebase UID)
   public getMe(): Promise<User> {
     return this.request<User>('/auth/me');
-  }
-
-  public async login(email: string, password?: string): Promise<{ user: User; token: string }> {
-    const data = await this.request<{ user: User; token: string }>('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password: password || 'hashed_pass' }),
-    });
-    this.setActiveUser(data.user.id);
-    return data;
-  }
-
-  public async register(email: string, firstName: string, lastName: string, systemRole: string = 'USER'): Promise<User> {
-    const user = await this.request<User>('/auth/register', {
-      method: 'POST',
-      body: JSON.stringify({ email, firstName, lastName, systemRole }),
-    });
-    this.setActiveUser(user.id);
-    return user;
   }
 
   // Organizations
@@ -212,7 +190,7 @@ export class ApiClient {
   }
 
   public getNotifications(): Promise<NotificationItem[]> {
-    return this.request<NotificationItem[]>(`/notifications?userId=${this.activeUserId}`);
+    return this.request<NotificationItem[]>('/notifications');
   }
 
   public markNotificationAsRead(id: string): Promise<{ status: string }> {
@@ -231,6 +209,13 @@ export class ApiClient {
     return this.request<{ status: string; message: string }>('/data/clear', {
       method: 'POST',
     });
+  }
+}
+
+export class ApiRequestError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = 'ApiRequestError';
   }
 }
 

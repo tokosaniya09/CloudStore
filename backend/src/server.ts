@@ -11,6 +11,7 @@ import { s3StorageService, localStorageManager } from './services/s3.service.ts'
 import { auditService } from './services/audit.service.ts';
 import { redisCache } from './services/redis.service.ts';
 import { db } from './db.js';
+import { requireFirebaseAuth } from './middleware/auth.middleware.ts';
 
 async function startServer() {
   await db.init();
@@ -33,54 +34,39 @@ async function startServer() {
     next();
   });
 
-  // Extract actor user ID from Bearer token
-  const getActorUserId = (req: Request): string => {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.substring(7);
-      // Format: jwt_access_usr-001_123456789
-      const parts = token.split('_');
-      if (parts.length >= 3 && parts[2]) {
-        return parts[2];
-      }
-    }
-    return req.query.userId as string || 'usr-001';
-  };
-
   // --- API ROUTES ---
+
+  // Public API exceptions are limited to health and share-token endpoints.
+  // All other API paths, including legacy upload aliases, require Firebase identity.
+  app.use('/api', (req, res, next) => {
+    const pathname = req.originalUrl.split('?')[0];
+    const isReadRequest = req.method === 'GET' || req.method === 'HEAD';
+    const isHealthCheck = isReadRequest && pathname === '/api/v1/health';
+    const isPublicShareRead = isReadRequest
+      && /^\/api\/v1\/sharing\/public\/[^/]+(?:\/download)?\/?$/.test(pathname);
+
+    if (isHealthCheck || isPublicShareRead) {
+      return next();
+    }
+
+    return requireFirebaseAuth(req, res, next);
+  });
 
   // Health check
   app.get('/api/v1/health', (req, res) => {
     res.json({ status: 'ok', service: 'CloudStore API Gateway', timestamp: new Date().toISOString() });
   });
 
-  // 1. Auth Routes
-  app.post('/api/v1/auth/login', (req, res) => {
-    try {
-      const { email, password } = req.body;
-      const result = authService.login(email, password || 'hashed_pass');
-      res.json(result);
-    } catch (err: any) {
-      res.status(401).json({ error: err.message });
-    }
-  });
-
-  app.post('/api/v1/auth/register', (req, res) => {
-    try {
-      const { email, firstName, lastName, systemRole } = req.body;
-      const user = authService.register(email, firstName, lastName, systemRole);
-      res.status(201).json(user);
-    } catch (err: any) {
-      res.status(400).json({ error: err.message });
-    }
-  });
-
-  app.get('/api/v1/auth/users', (req, res) => {
-    res.json(authService.getAllUsers());
+  // Firebase handles credentials. CloudStore profile provisioning is a later phase;
+  // do not expose legacy endpoints that mint fake tokens or accept client-selected roles.
+  app.post(['/api/v1/auth/login', '/api/v1/auth/register'], (_req, res) => {
+    res.status(410).json({
+      error: 'Firebase Authentication handles sign-in. CloudStore profile provisioning is not available yet.',
+    });
   });
 
   app.get('/api/v1/auth/me', (req, res) => {
-    const userId = getActorUserId(req);
+    const userId = req.authenticatedUser!.uid;
     const user = authService.getUserById(userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
     res.json(user);
@@ -103,7 +89,7 @@ async function startServer() {
 
   app.post('/api/v1/orgs/:id/invite', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { email, role } = req.body;
       const member = orgService.inviteMember(req.params.id, email, role, actorUserId);
       res.status(201).json(member);
@@ -114,7 +100,7 @@ async function startServer() {
 
   app.patch('/api/v1/orgs/:id/quota', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { storageQuotaBytes } = req.body;
       const org = orgService.updateStorageQuota(req.params.id, Number(storageQuotaBytes), actorUserId);
       res.json(org);
@@ -131,7 +117,7 @@ async function startServer() {
 
   app.post('/api/v1/folders', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { name, parentId, orgId } = req.body;
       const folder = folderService.createFolder(name, parentId || null, orgId || 'org-101', actorUserId);
       res.status(201).json(folder);
@@ -142,7 +128,7 @@ async function startServer() {
 
   app.post('/api/v1/folders/:id/move', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { targetParentId, orgId } = req.body;
       const folder = folderService.moveFolder(req.params.id, targetParentId, orgId || 'org-101', actorUserId);
       res.json(folder);
@@ -153,7 +139,7 @@ async function startServer() {
 
   app.delete('/api/v1/folders/:id', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
       const result = folderService.deleteFolderRecursive(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder and contents deleted', ...result });
@@ -360,7 +346,7 @@ startxref
   // Complete Upload
   app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], async (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { uploadId, key, fileName, size, mimeType, extension, folderId, orgId, parts } = req.body;
 
       const file = await fileService.completeFileUpload(actorUserId, {
@@ -400,7 +386,7 @@ startxref
 
   app.post('/api/v1/files/:id/rollback', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { versionNumber } = req.body;
       const result = fileService.rollbackFileVersion(req.params.id, Number(versionNumber), actorUserId);
       res.json(result);
@@ -412,7 +398,7 @@ startxref
   // Pre-Signed Download URL
   app.get('/api/v1/files/:id/download', async (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const isDownload = req.query.download === 'true';
       const downloadUrl = await fileService.createDownloadUrl(req.params.id, actorUserId, isDownload);
       res.json({ downloadUrl });
@@ -424,7 +410,7 @@ startxref
   // Delete & Restore File
   app.delete('/api/v1/files/:id', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       fileService.deleteFile(req.params.id, actorUserId);
       res.json({ message: 'File moved to trash' });
     } catch (err: any) {
@@ -434,7 +420,7 @@ startxref
 
   app.delete('/api/v1/files/:id/permanent', async (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       await fileService.permanentDeleteFile(req.params.id, actorUserId);
       res.json({ message: 'File permanently deleted' });
     } catch (err: any) {
@@ -444,7 +430,7 @@ startxref
 
   app.post('/api/v1/files/:id/restore', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       fileService.restoreFile(req.params.id, actorUserId);
       res.json({ message: 'File restored from trash' });
     } catch (err: any) {
@@ -455,7 +441,7 @@ startxref
   // Folder Restore & Permanent Delete
   app.post('/api/v1/folders/:id/restore', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || (req.body.orgId as string) || 'org-101';
       const result = folderService.restoreFolderRecursive(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder restored from trash', ...result });
@@ -466,7 +452,7 @@ startxref
 
   app.delete('/api/v1/folders/:id/permanent', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
       folderService.permanentDeleteFolder(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder permanently deleted' });
@@ -489,7 +475,7 @@ startxref
 
   app.post('/api/v1/trash/empty', async (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || (req.body.orgId as string) || 'org-101';
       const result = await fileService.emptyTrash(orgId, actorUserId);
       res.json({ message: 'Trash emptied successfully', ...result });
@@ -501,7 +487,7 @@ startxref
   // 5. Sharing Routes
   app.post('/api/v1/sharing/grant', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, granteeType, granteeId, permissionLevel } = req.body;
       const perm = sharingService.grantPermission(
         fileId || null,
@@ -519,7 +505,7 @@ startxref
 
   app.post('/api/v1/sharing/public', (req, res) => {
     try {
-      const actorUserId = getActorUserId(req);
+      const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, permissionLevel, expiresInDays, maxDownloads } = req.body;
       const share = sharingService.createPublicShare(
         fileId || null,
@@ -570,7 +556,7 @@ startxref
   });
 
   app.get('/api/v1/notifications', (req, res) => {
-    const userId = (req.query.userId as string) || getActorUserId(req);
+    const userId = req.authenticatedUser!.uid;
     res.json(auditService.getNotificationsForUser(userId));
   });
 

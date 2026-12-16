@@ -5,24 +5,21 @@ import {
   Cloud,
   Lock,
   Mail,
-  User as UserIcon,
 } from 'lucide-react';
-import { User, Organization } from '../types/index.ts';
-import { apiClient } from '../api/client.ts';
 import { auth, googleProvider } from '../lib/firebase.ts';
-import { signInWithPopup } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  updateProfile,
+} from 'firebase/auth';
 
 interface AuthModalProps {
-  users: User[];
-  orgs: Organization[];
-  onSelectUser: (user: User) => void;
   isOpen: boolean;
   onClose: () => void;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
-  users,
-  onSelectUser,
   isOpen,
   onClose,
 }) => {
@@ -33,7 +30,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [password, setPassword] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
-  const [selectedRole, setSelectedRole] = useState<'ADMIN' | 'ORGANIZATION_ADMIN' | 'USER'>('USER');
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -43,27 +39,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg('');
     setLoading(true);
     try {
-      const result = await signInWithPopup(auth, googleProvider);
-      const firebaseUser = result.user;
-      
-      const nameParts = (firebaseUser.displayName || 'Google User').split(' ');
-      const fName = nameParts[0] || 'Google';
-      const lName = nameParts.slice(1).join(' ') || 'User';
-      const userEmail = firebaseUser.email || 'user@cloudstore.io';
-
-      let matchedUser = users.find((u) => u.email.toLowerCase() === userEmail.toLowerCase());
-
-      if (!matchedUser) {
-        matchedUser = await apiClient.register(userEmail, fName, lName, 'USER');
-      } else {
-        apiClient.setActiveUser(matchedUser.id);
-      }
-
-      onSelectUser(matchedUser);
+      await signInWithPopup(auth, googleProvider);
       onClose();
     } catch (err: any) {
       console.error('Google Sign in error:', err);
-      setErrorMsg(err.message || 'Google Sign-In failed. Please try again.');
+      setErrorMsg(err.code === 'auth/popup-closed-by-user'
+        ? 'Google sign-in was cancelled.'
+        : err.message || 'Google Sign-In failed. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -75,26 +57,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     try {
       if (activeAuthTab === 'signup') {
-        if (!email || !firstName || !lastName) {
+        if (!email || !password || !firstName.trim() || !lastName.trim()) {
           throw new Error('Please fill out all required fields.');
         }
-        const newUser = await apiClient.register(email, firstName, lastName, selectedRole);
-        onSelectUser(newUser);
+        const credential = await createUserWithEmailAndPassword(auth, email, password);
+        await updateProfile(credential.user, {
+          displayName: `${firstName.trim()} ${lastName.trim()}`,
+        });
         onClose();
       } else {
-        if (!email) {
-          throw new Error('Please enter your email address.');
+        if (!email || !password) {
+          throw new Error('Please enter your email address and password.');
         }
-        try {
-          const authResult = await apiClient.login(email, password);
-          onSelectUser(authResult.user);
-          onClose();
-        } catch (err: any) {
-          throw new Error('Account not found with this email. If you do not have an account, please click "Register Account".');
-        }
+        await signInWithEmailAndPassword(auth, email, password);
+        onClose();
       }
     } catch (err: any) {
-      setErrorMsg(err.message || 'Authentication failed');
+      const messages: Record<string, string> = {
+        'auth/email-already-in-use': 'An account already exists for this email. Please sign in instead.',
+        'auth/invalid-credential': 'Email or password is incorrect.',
+        'auth/invalid-email': 'Enter a valid email address.',
+        'auth/weak-password': 'Choose a stronger password (at least 6 characters).',
+        'auth/too-many-requests': 'Too many attempts. Please wait and try again.',
+      };
+      setErrorMsg(messages[err.code] || err.message || 'Authentication failed. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -272,16 +258,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Enterprise Role</label>
-                <select
-                  value={selectedRole}
-                  onChange={(e) => setSelectedRole(e.target.value as any)}
-                  className="w-full bg-gray-50 border border-gray-200 focus:border-blue-500 rounded-xl px-3.5 py-2.5 text-sm text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-100 transition-all cursor-pointer font-medium"
-                >
-                  <option value="USER">Standard Member (Upload & Manage Files)</option>
-                  <option value="ORGANIZATION_ADMIN">Organization Admin (Manage Members & Quotas)</option>
-                  <option value="ADMIN">System Administrator (Global Control & Audit Logs)</option>
-                </select>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Password</label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-gray-400 absolute left-3.5 top-3 pointer-events-none" />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    placeholder="••••••••"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full bg-gray-50 border border-gray-200 focus:border-blue-500 rounded-xl pl-10 pr-4 py-2.5 text-sm text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-100 transition-all"
+                  />
+                </div>
               </div>
 
               <button

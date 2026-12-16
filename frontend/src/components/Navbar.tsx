@@ -18,7 +18,6 @@ import { User, Organization, NotificationItem } from '../types/index.ts';
 import { apiClient } from '../api/client.ts';
 
 interface NavbarProps {
-  users: User[];
   activeUser: User | null;
   onSignOut: () => void;
   onOpenAuthModal: () => void;
@@ -31,7 +30,6 @@ interface NavbarProps {
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
-  users,
   activeUser,
   onSignOut,
   onOpenAuthModal,

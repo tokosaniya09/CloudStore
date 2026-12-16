@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { onAuthStateChanged, signOut as firebaseSignOut } from 'firebase/auth';
 import { Navbar } from './components/Navbar.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { FolderTree } from './components/FolderTree.tsx';
@@ -13,12 +14,15 @@ import { AuditLogViewer } from './components/AuditLogViewer.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 
 import { User, Organization, Folder, FileItem, NavigationTab } from './types/index.ts';
-import { apiClient } from './api/client.ts';
+import { ApiRequestError, apiClient } from './api/client.ts';
+import { auth } from './lib/firebase.ts';
 
 export default function App() {
-  const [users, setUsers] = useState<User[]>([]);
   const [activeUser, setActiveUser] = useState<User | null>(null);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileRetry, setProfileRetry] = useState(0);
 
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [activeOrgId, setActiveOrgId] = useState<string>('org-101');
@@ -37,45 +41,64 @@ export default function App() {
   const [previewModalFile, setPreviewModalFile] = useState<FileItem | null>(null);
 
   useEffect(() => {
-    initApp();
-  }, []);
+    let isMounted = true;
+    let authChangeId = 0;
+
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      const currentAuthChangeId = ++authChangeId;
+      const isCurrent = () => isMounted && currentAuthChangeId === authChangeId;
+      setAuthLoading(true);
+      setProfileError(null);
+
+      if (!firebaseUser) {
+        setActiveUser(null);
+        setOrgs([]);
+        setFolders([]);
+        setFiles([]);
+        setShowAuthModal(true);
+        setAuthLoading(false);
+        return;
+      }
+
+      setShowAuthModal(false);
+      try {
+        const profile = await apiClient.getMe();
+        if (!isCurrent()) return;
+        setActiveUser(profile);
+
+        try {
+          const orgList = await apiClient.getOrgs();
+          if (!isCurrent()) return;
+          setOrgs(orgList);
+          const userOrg = orgList.find((org) => org.ownerId === profile.id) || orgList[0];
+          if (userOrg) setActiveOrgId(userOrg.id);
+        } catch (error) {
+          console.error('Failed loading organizations:', error);
+        }
+      } catch (error) {
+        if (!isCurrent()) return;
+        setActiveUser(null);
+        setProfileError(error instanceof ApiRequestError && error.status === 404
+          ? 'Firebase sign-in succeeded, but this account does not have a CloudStore profile yet. Profile provisioning is not available in this phase.'
+          : error instanceof Error
+            ? `Could not load your CloudStore profile: ${error.message}`
+            : 'Could not load your CloudStore profile. Please try again.');
+      } finally {
+        if (isCurrent()) setAuthLoading(false);
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
+  }, [profileRetry]);
 
   useEffect(() => {
-    if (activeOrgId) {
+    if (activeOrgId && activeUser) {
       fetchOrgData();
     }
-  }, [activeOrgId]);
-
-  const initApp = async () => {
-    try {
-      const uList = await apiClient.getUsers();
-      setUsers(uList);
-
-      const savedUserId = localStorage.getItem('cloudstore_active_user_id');
-      let currentU: User | null = null;
-
-      if (savedUserId && uList.length > 0) {
-        currentU = uList.find((u) => u.id === savedUserId) || null;
-      }
-
-      if (currentU) {
-        setActiveUser(currentU);
-        apiClient.setActiveUser(currentU.id);
-      } else {
-        setActiveUser(null);
-        setShowAuthModal(true);
-      }
-
-      const oList = await apiClient.getOrgs();
-      setOrgs(oList);
-      if (oList.length > 0) {
-        setActiveOrgId(oList[0].id);
-      }
-    } catch (err) {
-      console.error('Failed initializing app state:', err);
-      setShowAuthModal(true);
-    }
-  };
+  }, [activeOrgId, activeUser]);
 
   const fetchOrgData = async () => {
     try {
@@ -92,32 +115,12 @@ export default function App() {
     }
   };
 
-  const handleSelectUser = async (user: User) => {
-    setActiveUser(user);
-    apiClient.setActiveUser(user.id);
-    setShowAuthModal(false);
-
-    // Refresh users & organizations for the newly signed in / registered user
+  const handleSignOut = async () => {
     try {
-      const [uList, oList] = await Promise.all([
-        apiClient.getUsers(),
-        apiClient.getOrgs(),
-      ]);
-      setUsers(uList);
-      setOrgs(oList);
-      if (oList.length > 0) {
-        const userOrg = oList.find((o) => o.ownerId === user.id) || oList[0];
-        setActiveOrgId(userOrg.id);
-      }
-    } catch (e) {
-      console.error('Error loading data for user:', e);
+      await firebaseSignOut(auth);
+    } catch (error) {
+      console.error('Failed signing out:', error);
     }
-  };
-
-  const handleSignOut = () => {
-    setActiveUser(null);
-    apiClient.setActiveUser('');
-    setShowAuthModal(true);
   };
 
   const handleOrgChange = (oId: string) => {
@@ -137,11 +140,43 @@ export default function App() {
   const activeOrg = orgs.find((o) => o.id === activeOrgId);
   const isDriveView = ['drive', 'shared', 'recent', 'starred', 'trash', 'explorer'].includes(activeTab);
 
+  if (authLoading) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#f8f9fa] text-sm text-gray-600">
+        Checking your Firebase session and CloudStore profile…
+      </div>
+    );
+  }
+
+  if (auth.currentUser && !activeUser) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#f8f9fa] p-6">
+        <div className="max-w-lg rounded-2xl border border-gray-200 bg-white p-8 text-center shadow-sm">
+          <h1 className="text-xl font-bold text-gray-900">CloudStore profile unavailable</h1>
+          <p className="mt-3 text-sm text-gray-600">{profileError || 'Your Firebase account is signed in, but its CloudStore profile could not be loaded.'}</p>
+          <div className="mt-6 flex justify-center gap-3">
+            <button
+              onClick={() => setProfileRetry((attempt) => attempt + 1)}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+              Try again
+            </button>
+            <button
+              onClick={handleSignOut}
+              className="rounded-xl border border-gray-300 px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-screen bg-[#f8f9fa] text-gray-800 font-sans flex flex-col antialiased overflow-hidden">
       {/* Top Navbar */}
       <Navbar
-        users={users}
         activeUser={activeUser}
         onSignOut={handleSignOut}
         onOpenAuthModal={() => setShowAuthModal(true)}
@@ -229,11 +264,8 @@ export default function App() {
         </main>
       </div>
 
-      {/* Auth & Role Persona Selector Modal */}
+      {/* Firebase Authentication Modal */}
       <AuthModal
-        users={users}
-        orgs={orgs}
-        onSelectUser={handleSelectUser}
         isOpen={showAuthModal}
         onClose={() => setShowAuthModal(false)}
       />
