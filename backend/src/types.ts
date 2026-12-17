@@ -81,6 +81,7 @@ export interface FilePermission {
   granteeType: GranteeType;
   granteeId: string;
   permissionLevel: PermissionLevel;
+  isRestriction?: boolean;
   grantedById: string;
   createdAt: string;
 }

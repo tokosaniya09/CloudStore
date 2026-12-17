@@ -2,6 +2,13 @@ import { db } from '../db.js';
 import { FilePermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
 import { kafkaService } from './kafka.service.ts';
 
+export class GrantPermissionError extends Error {
+  constructor(public readonly code: 'INVALID_INPUT' | 'RESOURCE_NOT_FOUND', message: string) {
+    super(message);
+    this.name = 'GrantPermissionError';
+  }
+}
+
 export class SharingService {
   /**
    * Grant direct permission to User or Organization
@@ -15,12 +22,17 @@ export class SharingService {
     grantedById: string
   ): Promise<FilePermission> {
     if (Boolean(fileId) === Boolean(folderId)) {
-      throw new Error('Specify exactly one of fileId or folderId');
+      throw new GrantPermissionError('INVALID_INPUT', 'Specify exactly one of fileId or folderId');
     }
-    if (granteeType !== 'USER' && granteeType !== 'ORGANIZATION') throw new Error('Invalid granteeType');
-    if (permissionLevel !== 'VIEW' && permissionLevel !== 'EDIT' && permissionLevel !== 'OWNER') throw new Error('Invalid permissionLevel');
-    if (fileId && !db.files.has(fileId)) throw new Error('File not found');
-    if (folderId && !db.folders.has(folderId)) throw new Error('Folder not found');
+    if ((fileId !== null && (typeof fileId !== 'string' || fileId.trim() === ''))
+      || (folderId !== null && (typeof folderId !== 'string' || folderId.trim() === ''))
+      || typeof granteeId !== 'string' || granteeId.trim() === '') {
+      throw new GrantPermissionError('INVALID_INPUT', 'Invalid permission grant input');
+    }
+    if (granteeType !== 'USER' && granteeType !== 'ORGANIZATION') throw new GrantPermissionError('INVALID_INPUT', 'Invalid granteeType');
+    if (permissionLevel !== 'VIEW' && permissionLevel !== 'EDIT' && permissionLevel !== 'OWNER') throw new GrantPermissionError('INVALID_INPUT', 'Invalid permissionLevel');
+    if (fileId && !db.files.has(fileId)) throw new GrantPermissionError('RESOURCE_NOT_FOUND', 'File not found');
+    if (folderId && !db.folders.has(folderId)) throw new GrantPermissionError('RESOURCE_NOT_FOUND', 'Folder not found');
 
     const permId = 'perm-' + Math.random().toString(36).substring(2, 9);
     const permission: FilePermission = {

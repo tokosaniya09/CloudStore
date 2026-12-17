@@ -6,7 +6,7 @@ import { authService } from './services/auth.service.ts';
 import { fileService } from './services/file.service.ts';
 import { folderService } from './services/folder.service.ts';
 import { orgService } from './services/org.service.ts';
-import { sharingService } from './services/sharing.service.ts';
+import { GrantPermissionError, sharingService } from './services/sharing.service.ts';
 import { s3StorageService, localStorageManager } from './services/s3.service.ts';
 import { auditService } from './services/audit.service.ts';
 import { redisCache } from './services/redis.service.ts';
@@ -538,6 +538,11 @@ async function startServer() {
       );
       res.status(201).json(perm);
     } catch (err: any) {
+      if (err instanceof GrantPermissionError) {
+        const status = err.code === 'INVALID_INPUT' ? 400 : 404;
+        res.status(status).json({ error: err.message });
+        return;
+      }
       console.error('Failed to persist sharing permission:', err);
       res.status(500).json({ error: 'Failed to save sharing permission' });
     }
