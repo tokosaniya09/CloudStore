@@ -152,11 +152,11 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/v1/orgs/:id/quota', orgAccess, (req, res) => {
+  app.patch('/api/v1/orgs/:id/quota', orgAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { storageQuotaBytes } = req.body;
-      const org = orgService.updateStorageQuota(req.params.id, Number(storageQuotaBytes), actorUserId);
+      const org = await orgService.updateStorageQuota(req.params.id, Number(storageQuotaBytes), actorUserId);
       res.json(org);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -169,22 +169,22 @@ async function startServer() {
     res.json(folderService.getFoldersInOrg(orgId));
   });
 
-  app.post('/api/v1/folders', orgAccess, (req, res) => {
+  app.post('/api/v1/folders', orgAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { name, parentId, orgId } = req.body;
-      const folder = folderService.createFolder(name, parentId || null, orgId || 'org-101', actorUserId);
+      const folder = await folderService.createFolder(name, parentId || null, orgId || 'org-101', actorUserId);
       res.status(201).json(folder);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  app.post('/api/v1/folders/:id/move', folderAccess, (req, res) => {
+  app.post('/api/v1/folders/:id/move', folderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { targetParentId, orgId } = req.body;
-      const folder = folderService.moveFolder(req.params.id, targetParentId, orgId || 'org-101', actorUserId);
+      const folder = await folderService.moveFolder(req.params.id, targetParentId, orgId || 'org-101', actorUserId);
       res.json(folder);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -423,11 +423,11 @@ async function startServer() {
     res.json(fileService.getFileVersions(req.params.id));
   });
 
-  app.post('/api/v1/files/:id/rollback', fileAccess, (req, res) => {
+  app.post('/api/v1/files/:id/rollback', fileAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { versionNumber } = req.body;
-      const result = fileService.rollbackFileVersion(req.params.id, Number(versionNumber), actorUserId);
+      const result = await fileService.rollbackFileVersion(req.params.id, Number(versionNumber), actorUserId);
       res.json(result);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -447,10 +447,10 @@ async function startServer() {
   });
 
   // Delete & Restore File
-  app.delete('/api/v1/files/:id', fileAccess, (req, res) => {
+  app.delete('/api/v1/files/:id', fileAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
-      fileService.deleteFile(req.params.id, actorUserId);
+      await fileService.deleteFile(req.params.id, actorUserId);
       res.json({ message: 'File moved to trash' });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -467,10 +467,10 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/files/:id/restore', fileAccess, (req, res) => {
+  app.post('/api/v1/files/:id/restore', fileAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
-      fileService.restoreFile(req.params.id, actorUserId);
+      await fileService.restoreFile(req.params.id, actorUserId);
       res.json({ message: 'File restored from trash' });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -478,22 +478,22 @@ async function startServer() {
   });
 
   // Folder Restore & Permanent Delete
-  app.post('/api/v1/folders/:id/restore', folderAccess, (req, res) => {
+  app.post('/api/v1/folders/:id/restore', folderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || (req.body.orgId as string) || 'org-101';
-      const result = folderService.restoreFolderRecursive(req.params.id, orgId, actorUserId);
+      const result = await folderService.restoreFolderRecursive(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder restored from trash', ...result });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  app.delete('/api/v1/folders/:id/permanent', folderAccess, (req, res) => {
+  app.delete('/api/v1/folders/:id/permanent', folderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
-      folderService.permanentDeleteFolder(req.params.id, orgId, actorUserId);
+      await folderService.permanentDeleteFolder(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder permanently deleted' });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -581,7 +581,7 @@ async function startServer() {
       if (!file) throw new Error('File not found');
 
       sharingService.recordPublicDownload(req.params.token);
-      const downloadUrl = await s3StorageService.generatePreSignedDownloadUrl(file.s3StorageKey, file.name, true, 60);
+      const downloadUrl = await s3StorageService.generatePreSignedDownloadUrl(file.s3StorageKey, file.name, true, 60, file.id);
       res.json({ downloadUrl, file });
     } catch (err: any) {
       res.status(400).json({ error: err.message });

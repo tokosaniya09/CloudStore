@@ -6,7 +6,7 @@ export class FolderService {
   /**
    * Create new folder with Materialized Path computation
    */
-  public createFolder(name: string, parentId: string | null, orgId: string, ownerId: string): Folder {
+  public async createFolder(name: string, parentId: string | null, orgId: string, ownerId: string): Promise<Folder> {
     // Check name duplicate in same parent folder
     const existing = Array.from(db.folders.values()).find(
       (f) => f.organizationId === orgId && f.parentId === parentId && f.name.toLowerCase() === name.toLowerCase() && !f.isDeleted
@@ -41,8 +41,7 @@ export class FolderService {
       updatedAt: now,
     };
 
-    db.folders.set(folder.id, folder);
-    db.saveFolder(folder);
+    await db.saveFolder(folder);
 
     // Emit Kafka event
     kafkaService.publish('file-events-topic', folder.id, {
@@ -58,7 +57,7 @@ export class FolderService {
   /**
    * Move a folder and all its subfolders/files using single atomic path replacement
    */
-  public moveFolder(folderId: string, targetParentId: string | null, orgId: string, actorUserId: string): Folder {
+  public async moveFolder(folderId: string, targetParentId: string | null, orgId: string, actorUserId: string): Promise<Folder> {
     const folder = db.folders.get(folderId);
     if (!folder || folder.organizationId !== orgId || folder.isDeleted) {
       throw new Error('Source folder not found');
@@ -99,7 +98,7 @@ export class FolderService {
     folder.parentId = targetParentId;
     folder.materializedPath = newPathPrefix;
     folder.updatedAt = now;
-    db.saveFolder(folder);
+    await db.saveFolder(folder);
 
     // 2. Atomic SQL bulk path replacement simulation for all descendant subtrees
     let updatedDescendants = 0;
@@ -108,7 +107,7 @@ export class FolderService {
         // Replace old prefix with new prefix
         descendant.materializedPath = descendant.materializedPath.replace(oldPathPrefix, newPathPrefix);
         descendant.updatedAt = now;
-        db.saveFolder(descendant);
+        await db.saveFolder(descendant);
         updatedDescendants++;
       }
     }
@@ -126,7 +125,7 @@ export class FolderService {
   /**
    * Cascade soft-delete all folders and files in a subtree
    */
-  public deleteFolderRecursive(folderId: string, orgId: string, actorUserId: string): { deletedFolders: number; deletedFiles: number } {
+  public async deleteFolderRecursive(folderId: string, orgId: string, actorUserId: string): Promise<{ deletedFolders: number; deletedFiles: number }> {
     const targetFolder = db.folders.get(folderId);
     if (!targetFolder || targetFolder.organizationId !== orgId || targetFolder.isDeleted) {
       throw new Error('Folder not found or already deleted');
@@ -144,7 +143,7 @@ export class FolderService {
         folder.isDeleted = true;
         folder.deletedAt = now;
         folder.updatedAt = now;
-        db.saveFolder(folder);
+        await db.saveFolder(folder);
         deletedFoldersCount++;
       }
     }
@@ -157,7 +156,7 @@ export class FolderService {
           file.isDeleted = true;
           file.deletedAt = now;
           file.updatedAt = now;
-          db.saveFile(file);
+          await db.saveFile(file);
           deletedFilesCount++;
         }
       }
@@ -181,7 +180,7 @@ export class FolderService {
     return Array.from(db.folders.values()).filter((f) => f.organizationId === orgId && f.isDeleted);
   }
 
-  public restoreFolderRecursive(folderId: string, orgId: string, actorUserId: string): { restoredFolders: number; restoredFiles: number } {
+  public async restoreFolderRecursive(folderId: string, orgId: string, actorUserId: string): Promise<{ restoredFolders: number; restoredFiles: number }> {
     const targetFolder = db.folders.get(folderId);
     if (!targetFolder || targetFolder.organizationId !== orgId || !targetFolder.isDeleted) {
       throw new Error('Folder not found or not in trash');
@@ -197,7 +196,7 @@ export class FolderService {
         folder.isDeleted = false;
         folder.deletedAt = null;
         folder.updatedAt = now;
-        db.saveFolder(folder);
+        await db.saveFolder(folder);
         restoredFolders++;
       }
     }
@@ -209,7 +208,7 @@ export class FolderService {
           file.isDeleted = false;
           file.deletedAt = null;
           file.updatedAt = now;
-          db.saveFile(file);
+          await db.saveFile(file);
           restoredFiles++;
         }
       }
@@ -225,7 +224,7 @@ export class FolderService {
     return { restoredFolders, restoredFiles };
   }
 
-  public permanentDeleteFolder(folderId: string, orgId: string, actorUserId: string): void {
+  public async permanentDeleteFolder(folderId: string, orgId: string, actorUserId: string): Promise<void> {
     const targetFolder = db.folders.get(folderId);
     if (!targetFolder || targetFolder.organizationId !== orgId) {
       throw new Error('Folder not found');
@@ -236,14 +235,14 @@ export class FolderService {
       if (file.organizationId === orgId && file.folderId) {
         const fileFolder = db.folders.get(file.folderId);
         if (fileFolder && fileFolder.materializedPath.startsWith(targetPrefix)) {
-          db.removeFile(file.id);
+          await db.removeFile(file.id);
         }
       }
     }
 
     for (const folder of Array.from(db.folders.values())) {
       if (folder.materializedPath.startsWith(targetPrefix) && folder.organizationId === orgId) {
-        db.removeFolder(folder.id);
+        await db.removeFolder(folder.id);
       }
     }
   }

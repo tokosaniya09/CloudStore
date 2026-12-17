@@ -74,7 +74,7 @@ export class FileService {
       org.storageUsedBytes += req.sizeBytes;
     }
     org.updatedAt = now;
-    db.saveOrg(org);
+    await db.saveOrg(org);
 
     // Save FileVersion record
     const version: FileVersion = {
@@ -110,7 +110,7 @@ export class FileService {
   /**
    * Rollback file to a specific prior version
    */
-  public rollbackFileVersion(fileId: string, versionNumber: number, userId: string): { file: FileItem; newVersion: FileVersion } {
+  public async rollbackFileVersion(fileId: string, versionNumber: number, userId: string): Promise<{ file: FileItem; newVersion: FileVersion }> {
     const file = db.files.get(fileId);
     if (!file || file.isDeleted) {
       throw new Error('File not found');
@@ -140,8 +140,8 @@ export class FileService {
       uploadedById: userId,
       createdAt: now,
     };
-    db.saveFile(file);
-    db.saveFileVersion(rollbackVersion);
+    await db.saveFile(file);
+    await db.saveFileVersion(rollbackVersion);
 
     kafkaService.publish('file-events-topic', file.id, {
       eventType: 'FileVersionRollback',
@@ -191,18 +191,18 @@ export class FileService {
   /**
    * Soft delete file & restore file
    */
-  public deleteFile(fileId: string, userId: string): void {
+  public async deleteFile(fileId: string, userId: string): Promise<void> {
     const file = db.files.get(fileId);
     if (!file || file.isDeleted) throw new Error('File not found');
 
     file.isDeleted = true;
     file.deletedAt = new Date().toISOString();
-    db.saveFile(file);
+    await db.saveFile(file);
 
     const org = db.organizations.get(file.organizationId);
     if (org) {
       org.storageUsedBytes = Math.max(0, org.storageUsedBytes - file.sizeBytes);
-      db.saveOrg(org);
+      await db.saveOrg(org);
     }
 
     kafkaService.publish('file-events-topic', file.id, {
@@ -213,18 +213,18 @@ export class FileService {
     });
   }
 
-  public restoreFile(fileId: string, userId: string): void {
+  public async restoreFile(fileId: string, userId: string): Promise<void> {
     const file = db.files.get(fileId);
     if (!file || !file.isDeleted) throw new Error('File not found or not in trash');
 
     file.isDeleted = false;
     file.deletedAt = null;
-    db.saveFile(file);
+    await db.saveFile(file);
 
     const org = db.organizations.get(file.organizationId);
     if (org) {
       org.storageUsedBytes += file.sizeBytes;
-      db.saveOrg(org);
+      await db.saveOrg(org);
     }
 
     kafkaService.publish('file-events-topic', file.id, {
@@ -244,7 +244,7 @@ export class FileService {
       await s3StorageService.deleteObject(file.s3StorageKey);
     }
 
-    db.removeFile(file.id);
+    await db.removeFile(file.id);
     kafkaService.publish('file-events-topic', file.id, {
       eventType: 'FilePermanentlyDeleted',
       fileId: file.id,
@@ -266,7 +266,7 @@ export class FileService {
     let deletedFoldersCount = 0;
     const deletedFolders = Array.from(db.folders.values()).filter((f) => f.organizationId === orgId && f.isDeleted);
     for (const folder of deletedFolders) {
-      db.removeFolder(folder.id);
+      await db.removeFolder(folder.id);
       deletedFoldersCount++;
     }
 

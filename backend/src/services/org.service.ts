@@ -78,14 +78,14 @@ export class OrgService {
     return member;
   }
 
-  public updateStorageQuota(orgId: string, newQuotaBytes: number, actorUserId: string): Organization {
+  public async updateStorageQuota(orgId: string, newQuotaBytes: number, actorUserId: string): Promise<Organization> {
     const org = db.organizations.get(orgId);
     if (!org) throw new Error('Organization not found');
 
     const oldQuota = org.storageQuotaBytes;
     org.storageQuotaBytes = newQuotaBytes;
     org.updatedAt = new Date().toISOString();
-    db.saveOrg(org);
+    await db.saveOrg(org);
 
     kafkaService.publish('org-events-topic', orgId, {
       eventType: 'StorageQuotaUpdated',

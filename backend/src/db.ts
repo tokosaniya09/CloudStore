@@ -268,30 +268,18 @@ class DatabaseStore {
   }
 
   public async saveOrg(org: Organization) {
+    await setDoc(doc(firestoreDb, 'organizations', org.id), org);
     this.organizations.set(org.id, org);
-    try {
-      await setDoc(doc(firestoreDb, 'organizations', org.id), org);
-    } catch (err) {
-      console.error('Error saving org to Firestore:', err);
-    }
   }
 
   public async saveFolder(folder: Folder) {
+    await setDoc(doc(firestoreDb, 'folders', folder.id), folder);
     this.folders.set(folder.id, folder);
-    try {
-      await setDoc(doc(firestoreDb, 'folders', folder.id), folder);
-    } catch (err) {
-      console.error('Error saving folder to Firestore:', err);
-    }
   }
 
   public async removeFolder(folderId: string) {
+    await deleteDoc(doc(firestoreDb, 'folders', folderId));
     this.folders.delete(folderId);
-    try {
-      await deleteDoc(doc(firestoreDb, 'folders', folderId));
-    } catch (err) {
-      console.error('Error removing folder from Firestore:', err);
-    }
   }
 
   public async saveFile(file: FileItem) {
@@ -300,12 +288,8 @@ class DatabaseStore {
   }
 
   public async removeFile(fileId: string) {
+    await deleteDoc(doc(firestoreDb, 'files', fileId));
     this.files.delete(fileId);
-    try {
-      await deleteDoc(doc(firestoreDb, 'files', fileId));
-    } catch (err) {
-      console.error('Error removing file from Firestore:', err);
-    }
   }
 
   public async clearAllData() {
