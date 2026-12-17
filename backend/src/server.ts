@@ -186,9 +186,15 @@ async function startServer() {
   });
 
   // 3. Folder Routes (Materialized Path Pattern)
-  app.get('/api/v1/folders', orgAccess, (req, res) => {
+  app.get('/api/v1/folders', async (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
-    res.json(folderService.getFoldersInOrg(orgId));
+    try {
+      const folders = folderService.getFoldersInOrg(orgId);
+      res.json(await sharingService.filterVisibleResources(req.authenticatedUser!.uid, folders, 'FOLDER'));
+    } catch (error) {
+      console.error('Folder visibility check failed:', error);
+      res.status(500).json({ error: 'Could not retrieve folders.' });
+    }
   });
 
   app.post('/api/v1/folders', orgAccess, async (req, res) => {
@@ -432,10 +438,16 @@ async function startServer() {
   });
 
   // Search Files
-  app.get('/api/v1/files/search', orgAccess, (req, res) => {
+  app.get('/api/v1/files/search', async (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
     const query = (req.query.query as string) || '';
-    res.json(fileService.searchFiles(orgId, query));
+    try {
+      const files = fileService.searchFiles(orgId, query);
+      res.json(await sharingService.filterVisibleResources(req.authenticatedUser!.uid, files, 'FILE'));
+    } catch (error) {
+      console.error('File search visibility check failed:', error);
+      res.status(500).json({ error: 'Could not search files.' });
+    }
   });
 
   // Get File Versions & Rollback
@@ -521,11 +533,13 @@ async function startServer() {
   });
 
   // Trash collection & Empty Trash
-  app.get('/api/v1/trash', orgAccess, (req, res) => {
+  app.get('/api/v1/trash', orgAccess, async (req, res) => {
     try {
       const orgId = (req.query.orgId as string) || 'org-101';
-      const files = fileService.getTrashFiles(orgId);
-      const folders = folderService.getTrashFolders(orgId);
+      const files = await sharingService.filterVisibleResources(
+        req.authenticatedUser!.uid, fileService.getTrashFiles(orgId), 'FILE');
+      const folders = await sharingService.filterVisibleResources(
+        req.authenticatedUser!.uid, folderService.getTrashFolders(orgId), 'FOLDER');
       res.json({ files, folders });
     } catch (err: any) {
       res.status(400).json({ error: err.message });

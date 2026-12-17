@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx backend/src/server.ts",
     "test:backend": "node --experimental-test-module-mocks --import tsx --test backend/src/services/sharing.service.test.ts",
-    "typecheck:backend": "tsc --noEmit --pretty false --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --resolveJsonModule --skipLibCheck backend/src/types/express.d.ts backend/src/types.ts backend/src/services/sharing.service.ts backend/src/services/sharing.service.test.ts backend/src/middleware/file-permission.middleware.ts backend/src/services/org.service.ts backend/src/db.ts",
+    "typecheck:backend": "tsc --noEmit --pretty false --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --resolveJsonModule --skipLibCheck backend/src/types/express.d.ts backend/src/types.ts backend/src/services/sharing.service.ts backend/src/services/sharing.service.test.ts backend/src/services/file.service.ts backend/src/services/folder.service.ts backend/src/middleware/file-permission.middleware.ts backend/src/services/org.service.ts backend/src/db.ts",
     "build": "vite build && esbuild backend/src/server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist",

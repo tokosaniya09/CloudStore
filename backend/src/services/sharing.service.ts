@@ -51,6 +51,17 @@ export class SharingService {
     return effective;
   }
 
+  public async filterVisibleResources<T extends { id: string }>(
+    userId: string,
+    resources: T[],
+    resourceType: 'FILE' | 'FOLDER',
+  ): Promise<T[]> {
+    const permissions = await Promise.all(resources.map((resource) =>
+      this.getEffectivePermission(userId, resourceType === 'FILE' ? resource.id : undefined,
+        resourceType === 'FOLDER' ? resource.id : undefined)));
+    return resources.filter((_resource, index) => permissions[index] !== null);
+  }
+
   /**
    * Grant direct permission to User or Organization
    */

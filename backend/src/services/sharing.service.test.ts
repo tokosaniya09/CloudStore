@@ -168,3 +168,43 @@ test('active organization and external USER grants permit reads', async () => {
 test('missing files return 404', async () => {
   assert.deepEqual(await authorizeFileRead('alice', 'missing-file'), { statusCode: 404, nextCalled: false });
 });
+
+test('collection filtering hides private resources and includes active organization or direct USER grants', async () => {
+  db.files.set('private-file', file('private-file', null));
+  db.files.set('org-file', file('org-file', null));
+  db.files.set('external-file', file('external-file', null));
+  db.filePermissions.push(
+    { ...permission('org-file', 'ORGANIZATION', 'org', 'VIEW'), fileId: 'org-file', folderId: null },
+    { ...permission('external-file', 'USER', 'outside-user', 'EDIT'), fileId: 'external-file', folderId: null },
+  );
+  activeMembers.add('org:member');
+
+  const memberVisible = await sharing.filterVisibleResources('member',
+    [db.files.get('private-file')!, db.files.get('org-file')!, db.files.get('external-file')!], 'FILE');
+  assert.deepEqual(memberVisible.map((item) => item.id), ['org-file']);
+  const externalVisible = await sharing.filterVisibleResources('outside-user',
+    [db.files.get('private-file')!, db.files.get('org-file')!, db.files.get('external-file')!], 'FILE');
+  assert.deepEqual(externalVisible.map((item) => item.id), ['external-file']);
+});
+
+test('collection filtering respects inherited child restrictions and does not leak unauthorized folder contents', async () => {
+  db.folders.set('private-child', folder('private-child', 'parent'));
+  db.files.set('private-content', file('private-content', 'private-child'));
+  db.filePermissions.push(
+    permission('parent', 'USER', 'alice', 'VIEW'),
+    permission('private-child', 'USER', 'alice', 'VIEW', true),
+  );
+  const visibleFolders = await sharing.filterVisibleResources('alice',
+    [db.folders.get('parent')!, db.folders.get('private-child')!], 'FOLDER');
+  const visibleFiles = await sharing.filterVisibleResources('alice',
+    [db.files.get('private-content')!, db.files.get('sibling-file')!], 'FILE');
+  assert.deepEqual(visibleFolders.map((item) => item.id), ['parent']);
+  assert.deepEqual(visibleFiles.map((item) => item.id), ['sibling-file']);
+});
+
+test('collection filtering includes directly shared folders for external users', async () => {
+  db.filePermissions.push(permission('child', 'USER', 'outside-user', 'VIEW'));
+  const visible = await sharing.filterVisibleResources('outside-user',
+    [db.folders.get('parent')!, db.folders.get('child')!], 'FOLDER');
+  assert.deepEqual(visible.map((item) => item.id), ['child']);
+});
