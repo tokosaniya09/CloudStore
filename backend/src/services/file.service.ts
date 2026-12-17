@@ -8,10 +8,11 @@ export class FileService {
    * Complete direct S3 upload & create file / new version record in atomic transaction
    */
   public async completeFileUpload(userId: string, req: FileUploadCompleteRequest): Promise<FileItem> {
-    const org = db.organizations.get(req.orgId);
-    if (!org) {
+    const currentOrg = db.organizations.get(req.orgId);
+    if (!currentOrg) {
       throw new Error('Organization not found');
     }
+    const org = { ...currentOrg };
 
     // Complete Multipart Assembly in S3 or local storage
     if (req.uploadId) {
@@ -28,9 +29,10 @@ export class FileService {
     }
 
     // Find existing file in same folder with same name
-    let file = Array.from(db.files.values()).find(
+    const existingFile = Array.from(db.files.values()).find(
       (f) => f.organizationId === req.orgId && f.folderId === req.folderId && f.name.toLowerCase() === req.fileName.toLowerCase() && !f.isDeleted
     );
+    let file = existingFile ? { ...existingFile } : undefined;
 
     const now = new Date().toISOString();
     let isNewFile = false;
@@ -111,10 +113,11 @@ export class FileService {
    * Rollback file to a specific prior version
    */
   public async rollbackFileVersion(fileId: string, versionNumber: number, userId: string): Promise<{ file: FileItem; newVersion: FileVersion }> {
-    const file = db.files.get(fileId);
-    if (!file || file.isDeleted) {
+    const currentFile = db.files.get(fileId);
+    if (!currentFile || currentFile.isDeleted) {
       throw new Error('File not found');
     }
+    const file = { ...currentFile };
 
     const targetVersion = db.fileVersions.find((v) => v.fileId === fileId && v.versionNumber === versionNumber);
     if (!targetVersion) {
@@ -192,15 +195,17 @@ export class FileService {
    * Soft delete file & restore file
    */
   public async deleteFile(fileId: string, userId: string): Promise<void> {
-    const file = db.files.get(fileId);
-    if (!file || file.isDeleted) throw new Error('File not found');
+    const currentFile = db.files.get(fileId);
+    if (!currentFile || currentFile.isDeleted) throw new Error('File not found');
+    const file = { ...currentFile };
 
     file.isDeleted = true;
     file.deletedAt = new Date().toISOString();
     await db.saveFile(file);
 
-    const org = db.organizations.get(file.organizationId);
-    if (org) {
+    const currentOrg = db.organizations.get(file.organizationId);
+    if (currentOrg) {
+      const org = { ...currentOrg };
       org.storageUsedBytes = Math.max(0, org.storageUsedBytes - file.sizeBytes);
       await db.saveOrg(org);
     }
@@ -214,15 +219,17 @@ export class FileService {
   }
 
   public async restoreFile(fileId: string, userId: string): Promise<void> {
-    const file = db.files.get(fileId);
-    if (!file || !file.isDeleted) throw new Error('File not found or not in trash');
+    const currentFile = db.files.get(fileId);
+    if (!currentFile || !currentFile.isDeleted) throw new Error('File not found or not in trash');
+    const file = { ...currentFile };
 
     file.isDeleted = false;
     file.deletedAt = null;
     await db.saveFile(file);
 
-    const org = db.organizations.get(file.organizationId);
-    if (org) {
+    const currentOrg = db.organizations.get(file.organizationId);
+    if (currentOrg) {
+      const org = { ...currentOrg };
       org.storageUsedBytes += file.sizeBytes;
       await db.saveOrg(org);
     }

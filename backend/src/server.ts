@@ -191,11 +191,11 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/v1/folders/:id', folderAccess, (req, res) => {
+  app.delete('/api/v1/folders/:id', folderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
-      const result = folderService.deleteFolderRecursive(req.params.id, orgId, actorUserId);
+      const result = await folderService.deleteFolderRecursive(req.params.id, orgId, actorUserId);
       res.json({ message: 'Folder and contents deleted', ...result });
     } catch (err: any) {
       res.status(400).json({ error: err.message });

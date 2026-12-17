@@ -58,10 +58,11 @@ export class FolderService {
    * Move a folder and all its subfolders/files using single atomic path replacement
    */
   public async moveFolder(folderId: string, targetParentId: string | null, orgId: string, actorUserId: string): Promise<Folder> {
-    const folder = db.folders.get(folderId);
-    if (!folder || folder.organizationId !== orgId || folder.isDeleted) {
+    const currentFolder = db.folders.get(folderId);
+    if (!currentFolder || currentFolder.organizationId !== orgId || currentFolder.isDeleted) {
       throw new Error('Source folder not found');
     }
+    const folder = { ...currentFolder };
 
     const oldPathPrefix = folder.materializedPath; // e.g. /fld-001/fld-002/
 
@@ -102,7 +103,8 @@ export class FolderService {
 
     // 2. Atomic SQL bulk path replacement simulation for all descendant subtrees
     let updatedDescendants = 0;
-    for (const descendant of db.folders.values()) {
+    for (const currentDescendant of db.folders.values()) {
+      const descendant = { ...currentDescendant };
       if (descendant.id !== folderId && descendant.materializedPath.startsWith(oldPathPrefix) && descendant.organizationId === orgId && !descendant.isDeleted) {
         // Replace old prefix with new prefix
         descendant.materializedPath = descendant.materializedPath.replace(oldPathPrefix, newPathPrefix);
@@ -138,7 +140,8 @@ export class FolderService {
     let deletedFilesCount = 0;
 
     // 1. Soft-delete all subfolders matching path prefix
-    for (const folder of db.folders.values()) {
+    for (const currentFolder of db.folders.values()) {
+      const folder = { ...currentFolder };
       if (folder.materializedPath.startsWith(targetPrefix) && folder.organizationId === orgId && !folder.isDeleted) {
         folder.isDeleted = true;
         folder.deletedAt = now;
@@ -149,7 +152,8 @@ export class FolderService {
     }
 
     // 2. Soft-delete all files belonging to folders in this path prefix
-    for (const file of db.files.values()) {
+    for (const currentFile of db.files.values()) {
+      const file = { ...currentFile };
       if (file.organizationId === orgId && !file.isDeleted && file.folderId) {
         const fileFolder = db.folders.get(file.folderId);
         if (fileFolder && fileFolder.materializedPath.startsWith(targetPrefix)) {
@@ -191,7 +195,8 @@ export class FolderService {
     let restoredFolders = 0;
     let restoredFiles = 0;
 
-    for (const folder of db.folders.values()) {
+    for (const currentFolder of db.folders.values()) {
+      const folder = { ...currentFolder };
       if (folder.materializedPath.startsWith(targetPrefix) && folder.organizationId === orgId && folder.isDeleted) {
         folder.isDeleted = false;
         folder.deletedAt = null;
@@ -201,7 +206,8 @@ export class FolderService {
       }
     }
 
-    for (const file of db.files.values()) {
+    for (const currentFile of db.files.values()) {
+      const file = { ...currentFile };
       if (file.organizationId === orgId && file.isDeleted && file.folderId) {
         const fileFolder = db.folders.get(file.folderId);
         if (fileFolder && fileFolder.materializedPath.startsWith(targetPrefix)) {

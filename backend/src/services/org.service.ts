@@ -40,8 +40,9 @@ export class OrgService {
   }
 
   public async inviteMember(orgId: string, email: string, role: OrgRole, actorUserId: string): Promise<OrganizationMember> {
-    const org = db.organizations.get(orgId);
-    if (!org) throw new Error('Organization not found');
+    const currentOrg = db.organizations.get(orgId);
+    if (!currentOrg) throw new Error('Organization not found');
+    const org = { ...currentOrg };
 
     const user = Array.from(db.users.values()).find((u) => u.email.toLowerCase() === email.toLowerCase());
     if (!user) {
