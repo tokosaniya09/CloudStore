@@ -549,6 +549,12 @@ async function startServer() {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, granteeType, granteeId, permissionLevel } = req.body;
+      const effectivePermission = await sharingService.getEffectivePermission(actorUserId, fileId || undefined, folderId || undefined);
+      const resource = fileId ? db.files.get(fileId) : db.folders.get(folderId);
+      if (resource?.ownerId !== actorUserId && effectivePermission !== 'OWNER') {
+        res.status(403).json({ error: 'Sharing management permission required.' });
+        return;
+      }
       const perm = await sharingService.grantPermission(
         fileId || null,
         folderId || null,

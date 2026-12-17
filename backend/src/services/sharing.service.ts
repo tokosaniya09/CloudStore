@@ -1,6 +1,7 @@
 import { db } from '../db.js';
 import { FilePermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
 import { kafkaService } from './kafka.service.ts';
+import { orgService } from './org.service.ts';
 
 export class GrantPermissionError extends Error {
   constructor(public readonly code: 'INVALID_INPUT' | 'RESOURCE_NOT_FOUND', message: string) {
@@ -10,6 +11,40 @@ export class GrantPermissionError extends Error {
 }
 
 export class SharingService {
+  /** Resolve the strongest applicable grant at the target's nearest scope. */
+  public async getEffectivePermission(userId: string, fileId?: string, folderId?: string): Promise<PermissionLevel | null> {
+    const file = fileId ? db.files.get(fileId) : undefined;
+    const targetFolderId = folderId ?? file?.folderId ?? undefined;
+    const targetFolder = targetFolderId ? db.folders.get(targetFolderId) : undefined;
+    const ownerId = file?.ownerId ?? targetFolder?.ownerId;
+    if (ownerId === userId) return 'OWNER';
+
+    const folderChain: string[] = [];
+    let current = targetFolder;
+    const visited = new Set<string>();
+    while (current && !visited.has(current.id)) {
+      visited.add(current.id);
+      folderChain.unshift(current.id);
+      current = current.parentId ? db.folders.get(current.parentId) : undefined;
+    }
+    const scopedResourceIds = [...folderChain, ...(file ? [file.id] : [])];
+    let effective: PermissionLevel | null = null;
+    for (const resourceId of scopedResourceIds) {
+      const permissions = db.filePermissions.filter((permission) =>
+        permission.fileId === resourceId || permission.folderId === resourceId);
+      const applicable: FilePermission[] = [];
+      for (const permission of permissions) {
+        const applies = permission.granteeType === 'USER'
+          ? permission.granteeId === userId
+          : Boolean(await orgService.getMembership(permission.granteeId, userId));
+        if (applies) applicable.push(permission);
+      }
+      if (applicable.some((permission) => permission.isRestriction === true)) effective = null;
+      else if (applicable.length) effective = applicable[applicable.length - 1].permissionLevel;
+    }
+    return effective;
+  }
+
   /**
    * Grant direct permission to User or Organization
    */
