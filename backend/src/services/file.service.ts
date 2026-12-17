@@ -55,8 +55,7 @@ export class FileService {
         createdAt: now,
         updatedAt: now,
       };
-      db.files.set(file.id, file);
-      db.saveFile(file);
+      await db.saveFile(file);
     } else {
       // File exists - create NEW VERSION!
       const previousSizeBytes = file.sizeBytes;
@@ -68,7 +67,7 @@ export class FileService {
       // Adjust org storage used by delta
       const delta = req.sizeBytes - previousSizeBytes;
       org.storageUsedBytes += delta;
-      db.saveFile(file);
+      await db.saveFile(file);
     }
 
     if (isNewFile) {
@@ -87,7 +86,7 @@ export class FileService {
       uploadedById: userId,
       createdAt: now,
     };
-    db.saveFileVersion(version);
+    await db.saveFileVersion(version);
 
     // Invalidate Redis cache
     db.redisCache.delete(`file:${file.id}`);

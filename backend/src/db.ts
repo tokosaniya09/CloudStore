@@ -295,12 +295,8 @@ class DatabaseStore {
   }
 
   public async saveFile(file: FileItem) {
+    await setDoc(doc(firestoreDb, 'files', file.id), file);
     this.files.set(file.id, file);
-    try {
-      await setDoc(doc(firestoreDb, 'files', file.id), file);
-    } catch (err) {
-      console.error('Error saving file to Firestore:', err);
-    }
   }
 
   public async removeFile(fileId: string) {
@@ -341,16 +337,12 @@ class DatabaseStore {
   }
 
   public async saveFileVersion(version: FileVersion) {
+    await setDoc(doc(firestoreDb, 'fileVersions', version.id), version);
     const idx = this.fileVersions.findIndex((v) => v.id === version.id);
     if (idx >= 0) {
       this.fileVersions[idx] = version;
     } else {
       this.fileVersions.push(version);
-    }
-    try {
-      await setDoc(doc(firestoreDb, 'fileVersions', version.id), version);
-    } catch (err) {
-      console.error('Error saving file version to Firestore:', err);
     }
   }
 

@@ -208,7 +208,13 @@ async function startServer() {
     try {
       const { fileName, contentType, size, folderId, orgId } = req.body;
       const actualOrgId = req.organizationMembership!.organizationId;
-      if (folderId && db.folders.get(folderId)?.organizationId !== actualOrgId) return res.status(403).json({ error: 'Folder does not belong to this organization.' });
+      if (folderId) {
+        const folderSnapshot = await adminFirestore.collection('folders').doc(folderId).get();
+        const folder = folderSnapshot.exists ? folderSnapshot.data() : undefined;
+        if (!folder || folder.organizationId !== actualOrgId || folder.isDeleted === true) {
+          return res.status(403).json({ error: 'Folder not found, deleted, or outside this organization.' });
+        }
+      }
       const s3Key = s3StorageService.buildS3StorageKey(actualOrgId, folderId || null, fileName);
       const initData = await s3StorageService.initiateMultipartUpload(s3Key, contentType || 'application/octet-stream');
       const sessionId = randomUUID();
@@ -412,11 +418,23 @@ startxref
 
   // Complete Upload
   app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], async (req, res) => {
+    let claimedSessionId: string | undefined;
     try {
       const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      if ((req.body.key && req.body.key !== resolved.session.storageKey) || (req.body.uploadId && req.body.uploadId !== resolved.session.s3UploadId)) return res.status(400).json({ error: 'Upload identifiers do not match session.' });
+      await adminFirestore.runTransaction(async (transaction) => {
+        const ref = uploadSessions.doc(resolved.sessionId);
+        const current = await transaction.get(ref);
+        if (!current.exists || current.data()?.status !== 'active'
+          || current.data()?.ownerUid !== req.authenticatedUser!.uid
+          || current.data()?.organizationId !== resolved.session.organizationId) {
+          throw new Error('Upload session is no longer available for completion.');
+        }
+        transaction.update(ref, { status: 'completing', completionStartedAt: new Date().toISOString() });
+      });
+      claimedSessionId = resolved.sessionId;
       const actorUserId = req.authenticatedUser!.uid;
       const { fileName, size, mimeType, extension, parts } = req.body;
-      if ((req.body.key && req.body.key !== resolved.session.storageKey) || (req.body.uploadId && req.body.uploadId !== resolved.session.s3UploadId)) return res.status(400).json({ error: 'Upload identifiers do not match session.' });
 
       const file = await fileService.completeFileUpload(actorUserId, {
         uploadId: resolved.session.s3UploadId,
@@ -434,6 +452,9 @@ startxref
 
       res.status(201).json({ status: 'completed', file });
     } catch (err: any) {
+      if (claimedSessionId) {
+        await uploadSessions.doc(claimedSessionId).update({ status: 'failed', failureAt: new Date().toISOString(), failureMessage: String(err?.message || 'Completion failed') }).catch(() => {});
+      }
       res.status(400).json({ error: err.message });
     }
   });
