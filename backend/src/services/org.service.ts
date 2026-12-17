@@ -1,8 +1,17 @@
 import { db } from '../db.js';
 import { Organization, OrganizationMember, OrgRole } from '../types.js';
 import { kafkaService } from './kafka.service.ts';
+import { adminFirestore } from '../lib/firebase-admin.ts';
 
 export class OrgService {
+  /** Reads the canonical membership document directly so revocations apply on the next request. */
+  public async getMembership(orgId: string, userId: string): Promise<OrganizationMember | undefined> {
+    if (!orgId || !userId) return undefined;
+    const snapshot = await adminFirestore.collection('organizationMembers').doc(`${orgId}_${userId}`).get();
+    if (!snapshot.exists) return undefined;
+    const membership = snapshot.data() as OrganizationMember;
+    return membership.organizationId === orgId && membership.userId === userId ? membership : undefined;
+  }
   public getOrganizationById(orgId: string): Organization | undefined {
     return db.organizations.get(orgId);
   }

@@ -9,6 +9,7 @@ declare global {
 
     interface Request {
       authenticatedUser?: AuthenticatedIdentity;
+      organizationMembership?: import('../types.js').OrganizationMember;
     }
   }
 }
