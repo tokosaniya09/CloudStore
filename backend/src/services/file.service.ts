@@ -12,20 +12,9 @@ export class FileService {
     if (!currentOrg) {
       throw new Error('Organization not found');
     }
-    const org = { ...currentOrg };
-
-    // Complete Multipart Assembly in S3 or local storage
-    if (req.uploadId) {
-      if (req.parts && req.parts.length > 0) {
-        await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts);
-      } else {
-        localStorageManager.assembleChunks(req.uploadId, req.s3Key);
-      }
-    }
-
-    // Check storage quota constraint
-    if (org.storageUsedBytes + req.sizeBytes > org.storageQuotaBytes) {
-      throw new Error(`Organization storage quota exceeded (${(org.storageQuotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB limit)`);
+    if (!Number.isSafeInteger(req.sizeBytes) || req.sizeBytes < 0 || !req.fileName.trim()
+      || !req.mimeType || !req.extension || !req.s3Key.startsWith(`orgs/${req.orgId}/folders/${req.folderId || 'root'}/`)) {
+      throw new Error('Upload metadata is invalid.');
     }
 
     // Find existing file in same folder with same name
@@ -36,6 +25,17 @@ export class FileService {
 
     const now = new Date().toISOString();
     let isNewFile = false;
+
+    const quotaReservation = existingFile ? Math.max(0, req.sizeBytes - existingFile.sizeBytes) : req.sizeBytes;
+    await db.reserveUploadQuota(req.orgId, req.reservationId, quotaReservation);
+    let objectCompleted = false;
+    let metadataCommitted = false;
+    try {
+      if (req.uploadId) {
+        if (req.parts && req.parts.length > 0) await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts);
+        else localStorageManager.assembleChunks(req.uploadId, req.s3Key);
+      }
+      objectCompleted = true;
 
     if (!file) {
       isNewFile = true;
@@ -57,7 +57,6 @@ export class FileService {
         createdAt: now,
         updatedAt: now,
       };
-      await db.saveFile(file);
     } else {
       // File exists - create NEW VERSION!
       const previousSizeBytes = file.sizeBytes;
@@ -66,17 +65,7 @@ export class FileService {
       file.s3StorageKey = req.s3Key;
       file.updatedAt = now;
 
-      // Adjust org storage used by delta
-      const delta = req.sizeBytes - previousSizeBytes;
-      org.storageUsedBytes += delta;
-      await db.saveFile(file);
     }
-
-    if (isNewFile) {
-      org.storageUsedBytes += req.sizeBytes;
-    }
-    org.updatedAt = now;
-    await db.saveOrg(org);
 
     // Save FileVersion record
     const version: FileVersion = {
@@ -88,7 +77,9 @@ export class FileService {
       uploadedById: userId,
       createdAt: now,
     };
-    await db.saveFileVersion(version);
+    const storageDelta = isNewFile ? req.sizeBytes : req.sizeBytes - existingFile!.sizeBytes;
+    await db.commitUploadedFile(req.orgId, req.reservationId, file, version, storageDelta);
+    metadataCommitted = true;
 
     // Invalidate Redis cache
     db.redisCache.delete(`file:${file.id}`);
@@ -107,6 +98,22 @@ export class FileService {
     });
 
     return file;
+    } catch (error) {
+      if (metadataCommitted) {
+        console.error('Upload metadata committed, but post-commit processing failed:', error);
+        return file!;
+      }
+      try {
+        await db.releaseUploadQuota(req.orgId, req.reservationId);
+      } catch (releaseError) {
+        console.error('Failed to release upload quota reservation:', releaseError);
+      }
+      if (objectCompleted) {
+        try { await s3StorageService.deleteObject(req.s3Key); }
+        catch (cleanupError) { console.error('Failed to clean up completed upload object:', cleanupError); }
+      }
+      throw error;
+    }
   }
 
   /**

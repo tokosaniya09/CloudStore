@@ -3,6 +3,9 @@ import { after, before, beforeEach, mock, test } from 'node:test';
 import type { FileItem, FilePermission, Folder } from '../types.js';
 
 const db = {
+  organizations: new Map([['org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' }]]),
+  users: new Map([['alice', { id: 'alice', email: '', firstName: '', lastName: '', systemRole: 'USER' as const, isActive: true, createdAt: '', updatedAt: '' }]]),
+  redisCache: new Map<string, unknown>(),
   files: new Map<string, FileItem>(),
   folders: new Map<string, Folder>(),
   filePermissions: [] as FilePermission[],
@@ -16,8 +19,17 @@ const db = {
   async deleteOrganizationRootPermission(permissionId: string) {
     this.organizationRootPermissions = this.organizationRootPermissions.filter((permission) => permission.id !== permissionId);
   },
+  async reserveUploadQuota(_orgId: string, _reservationId: string, _bytes: number) { uploadOrder.push('reserve'); },
+  async commitUploadedFile(_orgId: string, _reservationId: string, file: FileItem, _version: import('../types.js').FileVersion, _delta: number) {
+    uploadOrder.push('metadata');
+    if (failMetadataCommit) throw new Error('Firestore metadata failure');
+    this.files.set(file.id, file);
+  },
+  async releaseUploadQuota() { uploadOrder.push('release'); },
 };
 const activeMembers = new Set<string>();
+const uploadOrder: string[] = [];
+let failMetadataCommit = false;
 
 mock.module(import.meta.resolve('../db.js'), { namedExports: { db } });
 mock.module(import.meta.resolve('./org.service.ts'), {
@@ -29,9 +41,20 @@ mock.module(import.meta.resolve('./org.service.ts'), {
   },
 });
 mock.module(import.meta.resolve('./kafka.service.ts'), { namedExports: { kafkaService: { publish: () => undefined } } });
+mock.module(import.meta.resolve('./s3.service.ts'), {
+  namedExports: {
+    s3StorageService: {
+      completeMultipartUpload: async () => { uploadOrder.push('s3-complete'); return true; },
+      deleteObject: async () => { uploadOrder.push('s3-delete'); return true; },
+    },
+    localStorageManager: { assembleChunks: () => undefined },
+  },
+});
 
 const { SharingService } = await import('./sharing.service.ts');
 const sharing = new SharingService();
+const { FileService } = await import('./file.service.ts');
+const fileService = new FileService();
 const { requireFilePermission } = await import('../middleware/file-permission.middleware.ts');
 
 const folder = (id: string, parentId: string | null = null, ownerId = 'owner'): Folder => ({
@@ -68,6 +91,8 @@ beforeEach(() => {
   db.filePermissions.length = 0;
   db.organizationRootPermissions.length = 0;
   activeMembers.clear();
+  uploadOrder.length = 0;
+  failMetadataCommit = false;
 });
 
 after(() => mock.restoreAll());
@@ -155,6 +180,28 @@ test('organization owners can grant and revoke root permissions through the serv
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
   await sharing.revokeOrganizationRootPermission('org', permission.id);
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
+});
+
+test('upload completion reserves quota before S3 and commits file metadata afterward', async () => {
+  db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
+  const completed = await fileService.completeFileUpload('alice', {
+    reservationId: 'session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
+    fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 20,
+    folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
+  });
+  assert.equal(completed.name, 'report.txt');
+  assert.deepEqual(uploadOrder, ['reserve', 's3-complete', 'metadata']);
+});
+
+test('metadata persistence failure after S3 completion releases quota and compensates by deleting object', async () => {
+  db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
+  failMetadataCommit = true;
+  await assert.rejects(() => fileService.completeFileUpload('alice', {
+    reservationId: 'session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
+    fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 20,
+    folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
+  }), /Firestore metadata failure/);
+  assert.deepEqual(uploadOrder, ['reserve', 's3-complete', 'metadata', 'release', 's3-delete']);
 });
 
 const authorizeFileRead = async (userId: string, fileId: string) => {

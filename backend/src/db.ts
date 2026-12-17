@@ -302,6 +302,82 @@ class DatabaseStore {
     this.organizations.set(org.id, org);
   }
 
+  public async reserveUploadQuota(organizationId: string, reservationId: string, reservedBytes: number): Promise<void> {
+    const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
+    const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
+    const updatedReserved = await adminFirestore.runTransaction(async (transaction) => {
+      const [organizationSnapshot, reservationSnapshot] = await Promise.all([
+        transaction.get(organizationRef), transaction.get(reservationRef),
+      ]);
+      if (!organizationSnapshot.exists || reservationSnapshot.exists) throw new Error('Upload reservation is invalid.');
+      const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
+      const currentlyReserved = organization.uploadReservedBytes || 0;
+      if (organization.storageUsedBytes + currentlyReserved + reservedBytes > organization.storageQuotaBytes) {
+        throw new Error('Organization storage quota exceeded.');
+      }
+      transaction.update(organizationRef, { uploadReservedBytes: currentlyReserved + reservedBytes });
+      transaction.create(reservationRef, { organizationId, reservedBytes, createdAt: new Date().toISOString() });
+      return currentlyReserved + reservedBytes;
+    });
+    const cached = this.organizations.get(organizationId);
+    if (cached) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });
+  }
+
+  public async commitUploadedFile(orgId: string, reservationId: string, file: FileItem, version: FileVersion, storageDeltaBytes: number): Promise<Organization> {
+    const organizationRef = adminFirestore.collection('organizations').doc(orgId);
+    const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(reservationId);
+    const fileRef = adminFirestore.collection('files').doc(file.id);
+    const versionRef = adminFirestore.collection('fileVersions').doc(version.id);
+    const organization = await adminFirestore.runTransaction(async (transaction) => {
+      const [orgSnapshot, reservationSnapshot, sessionSnapshot] = await Promise.all([
+        transaction.get(organizationRef), transaction.get(reservationRef), transaction.get(sessionRef),
+      ]);
+      if (!orgSnapshot.exists || !reservationSnapshot.exists || !sessionSnapshot.exists
+        || sessionSnapshot.data()?.status !== 'completing') throw new Error('Upload completion state is invalid.');
+      const current = orgSnapshot.data() as Organization & { uploadReservedBytes?: number };
+      const reservation = reservationSnapshot.data() as { reservedBytes: number };
+      const updated: Organization = {
+        ...current,
+        storageUsedBytes: current.storageUsedBytes + storageDeltaBytes,
+        uploadReservedBytes: Math.max(0, (current.uploadReservedBytes || 0) - reservation.reservedBytes),
+        updatedAt: new Date().toISOString(),
+      };
+      transaction.set(organizationRef, updated);
+      transaction.set(fileRef, file);
+      transaction.create(versionRef, version);
+      transaction.delete(reservationRef);
+      transaction.update(sessionRef, { status: 'completed', completedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      return updated;
+    });
+    this.organizations.set(organization.id, organization);
+    this.files.set(file.id, file);
+    this.fileVersions.push(version);
+    return organization;
+  }
+
+  public async releaseUploadQuota(organizationId: string, reservationId: string): Promise<void> {
+    const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
+    const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
+    const updatedReserved = await adminFirestore.runTransaction(async (transaction) => {
+      const [organizationSnapshot, reservationSnapshot] = await Promise.all([
+        transaction.get(organizationRef), transaction.get(reservationRef),
+      ]);
+      if (!reservationSnapshot.exists) return;
+      let updatedReserved: number | undefined;
+      if (organizationSnapshot.exists) {
+        const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
+        const reservation = reservationSnapshot.data() as { reservedBytes: number };
+        updatedReserved = Math.max(0, (organization.uploadReservedBytes || 0) - reservation.reservedBytes);
+        transaction.update(organizationRef, { uploadReservedBytes: updatedReserved });
+      }
+      transaction.delete(reservationRef);
+      return updatedReserved;
+    });
+    const cached = this.organizations.get(organizationId);
+    if (cached && updatedReserved !== undefined) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });
+  }
+
   public async saveFolder(folder: Folder) {
     await setDoc(doc(firestoreDb, 'folders', folder.id), folder);
     this.folders.set(folder.id, folder);
@@ -361,12 +437,8 @@ class DatabaseStore {
   }
 
   public async saveAuditLog(log: AuditLog) {
+    await setDoc(doc(firestoreDb, 'auditLogs', log.id), log);
     this.auditLogs.unshift(log);
-    try {
-      await setDoc(doc(firestoreDb, 'auditLogs', log.id), log);
-    } catch (err) {
-      console.error('Error saving audit log to Firestore:', err);
-    }
   }
 
   public async saveNotification(notif: NotificationItem) {

@@ -86,7 +86,7 @@ export class SharingService {
     organizationId: string, granteeType: GranteeType, granteeId: string,
     permissionLevel: PermissionLevel, grantedById: string,
   ): Promise<OrganizationRootPermission> {
-    if (!organizationId || typeof granteeId !== 'string' || !granteeId.trim()
+    if (!organizationId || !db.organizations.has(organizationId) || typeof granteeId !== 'string' || !granteeId.trim()
       || !['USER', 'ORGANIZATION'].includes(granteeType)
       || !['VIEW', 'EDIT', 'OWNER'].includes(permissionLevel)
       || (granteeType === 'ORGANIZATION' && granteeId !== organizationId)) {
@@ -114,6 +114,11 @@ export class SharingService {
       throw new RootPermissionError('NOT_FOUND', 'Root permission not found');
     }
     await db.deleteOrganizationRootPermission(permissionId);
+  }
+
+  public async listOrganizationRootPermissions(organizationId: string): Promise<OrganizationRootPermission[]> {
+    if (!db.organizations.has(organizationId)) throw new RootPermissionError('NOT_FOUND', 'Organization not found');
+    return db.getOrganizationRootPermissions(organizationId);
   }
 
   /**

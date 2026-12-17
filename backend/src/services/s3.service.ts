@@ -3,7 +3,6 @@ import path from 'path';
 import crypto from 'crypto';
 import {
   S3Client,
-  PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
@@ -165,28 +164,6 @@ export class S3StorageService {
     return `orgs/${orgId}/folders/${folderPath}/${uniqueSuffix}_${cleanFileName}`;
   }
 
-  // Generate Pre-Signed Upload URL (Live AWS S3 or Local S3 proxy)
-  public async generatePreSignedUploadUrl(
-    s3Key: string,
-    contentType: string,
-    expirationMinutes: number = 15
-  ): Promise<string> {
-    if (this.isUsingAwsS3() && this.s3Client) {
-      const command = new PutObjectCommand({
-        Bucket: this.bucketName,
-        Key: s3Key,
-        ContentType: contentType,
-      });
-      return await getSignedUrl(this.s3Client, command, {
-        expiresIn: expirationMinutes * 60,
-      });
-    }
-
-    // Fallback: Local proxy endpoint
-    const encodedKey = encodeURIComponent(s3Key);
-    return `/api/v1/files/upload-binary?key=${encodedKey}`;
-  }
-
   // Generate Pre-Signed Download URL (Live AWS S3 or Local S3 proxy)
   public async generatePreSignedDownloadUrl(
     s3Key: string,
@@ -238,7 +215,12 @@ export class S3StorageService {
   public async abortMultipartUpload(s3Key: string, uploadId: string): Promise<void> {
     if (this.isUsingAwsS3() && this.s3Client) {
       const { AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3');
-      await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }));
+      try {
+        await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }));
+      } catch (error) {
+        if (error && typeof error === 'object' && 'name' in error && error.name === 'NoSuchUpload') return;
+        throw error;
+      }
     }
   }
 

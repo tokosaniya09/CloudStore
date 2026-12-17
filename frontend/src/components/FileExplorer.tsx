@@ -185,79 +185,51 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     if (!e.target.files || !e.target.files[0]) return;
     const fileToUpload = e.target.files[0];
     setIsUploading(true);
-
+    let sessionId: string | undefined;
     try {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const arrayBuffer = reader.result as ArrayBuffer;
-
-        // 1. Init
-        const initRes = await fetch('/api/v1/files/upload-init', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileName: fileToUpload.name,
-            contentType: fileToUpload.type || 'application/octet-stream',
-            size: fileToUpload.size,
-            folderId: activeFolderId,
-            orgId: activeOrgId,
-          }),
-        });
-        if (!initRes.ok) {
-          const errData = await initRes.json().catch(() => ({}));
-          throw new Error(errData.error || `Upload initialization failed (${initRes.status})`);
-        }
-        const initData = await initRes.json();
-        const key = initData.s3Key || initData.key;
-        const presignRes = await fetch('/api/v1/files/upload-presign-part', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: initData.sessionId, uploadId: initData.uploadId, key, partNumber: 1 }),
+      const initRes = await apiClient.authenticatedFetch('/files/upload-init', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName: fileToUpload.name, contentType: fileToUpload.type || 'application/octet-stream', size: fileToUpload.size, folderId: activeFolderId, orgId: activeOrgId }),
+      });
+      if (!initRes.ok) throw new Error((await initRes.json().catch(() => ({}))).error || `Upload initialization failed (${initRes.status})`);
+      const initData = await initRes.json();
+      sessionId = initData.sessionId;
+      const key = initData.s3Key || initData.key;
+      const chunkSize = 8 * 1024 * 1024;
+      const totalParts = Math.max(1, Math.ceil(fileToUpload.size / chunkSize));
+      if (totalParts > 10_000) throw new Error('File is too large for multipart upload.');
+      const parts: Array<{ PartNumber: number; ETag: string }> = [];
+      for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+        const presignRes = await apiClient.authenticatedFetch('/files/upload-presign-part', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, uploadId: initData.uploadId, key, partNumber }),
         });
         if (!presignRes.ok) throw new Error(`Upload authorization failed (${presignRes.status})`);
-        const { url: presignedUrl } = await presignRes.json();
-        const url = presignedUrl.startsWith('http://') || presignedUrl.startsWith('https://')
-          ? presignedUrl
-          : `${presignedUrl}&sessionId=${encodeURIComponent(initData.sessionId)}`;
+        const { url: signedUrl } = await presignRes.json();
+        const url = signedUrl.startsWith('http://') || signedUrl.startsWith('https://')
+          ? signedUrl : `${signedUrl}&sessionId=${encodeURIComponent(sessionId)}`;
+        const chunk = fileToUpload.slice((partNumber - 1) * chunkSize, Math.min(partNumber * chunkSize, fileToUpload.size));
         const isS3Direct = url.startsWith('http://') || url.startsWith('https://');
-        const uploadRes = await fetch(url, {
-          method: isS3Direct ? 'PUT' : 'POST',
-          body: arrayBuffer,
-        });
-        if (!uploadRes.ok) throw new Error(`Upload failed (${uploadRes.status})`);
-        const etag = uploadRes.headers.get('ETag') || `local-part-${Date.now()}`;
-
-        // 3. Complete
-        const completeRes = await fetch('/api/v1/files/upload-complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uploadId: initData.uploadId,
-            sessionId: initData.sessionId,
-            key,
-            fileName: fileToUpload.name,
-            size: fileToUpload.size,
-            mimeType: fileToUpload.type || 'application/octet-stream',
-            extension: fileToUpload.name.split('.').pop() || 'dat',
-            folderId: activeFolderId,
-            orgId: activeOrgId,
-            parts: [{ PartNumber: 1, ETag: etag.replace(/"/g, '') }],
-          }),
-        });
-
-        if (!completeRes.ok) {
-          const completeErr = await completeRes.json().catch(() => ({}));
-          throw new Error(completeErr.error || `Failed to finalize file upload (${completeRes.status})`);
-        }
-
-        setIsUploading(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-        onRefresh();
-      };
-      reader.readAsArrayBuffer(fileToUpload);
+        const uploadRes = isS3Direct
+          ? await fetch(url, { method: 'PUT', body: chunk })
+          : await apiClient.authenticatedFetch(url.replace(/^\/api\/v1/, ''), { method: 'POST', body: chunk });
+        if (!uploadRes.ok) throw new Error(`Upload part ${partNumber} failed (${uploadRes.status})`);
+        const etag = uploadRes.headers.get('ETag');
+        if (isS3Direct && !etag) throw new Error('S3 did not return an ETag. Check the bucket CORS ExposeHeaders configuration.');
+        parts.push({ PartNumber: partNumber, ETag: (etag || `local-part-${partNumber}`).replace(/"/g, '') });
+      }
+      const completeRes = await apiClient.authenticatedFetch('/files/upload-complete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId: initData.uploadId, sessionId, key, fileName: fileToUpload.name, size: fileToUpload.size, mimeType: fileToUpload.type || 'application/octet-stream', extension: fileToUpload.name.split('.').pop() || 'dat', parts }),
+      });
+      if (!completeRes.ok) throw new Error((await completeRes.json().catch(() => ({}))).error || `Failed to finalize upload (${completeRes.status})`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      onRefresh();
     } catch (err: any) {
-      setIsUploading(false);
+      if (sessionId) await apiClient.authenticatedFetch('/files/upload-abort', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }) }).catch(() => {});
       alert(`Upload Error: ${err.message}`);
+    } finally {
+      setIsUploading(false);
     }
   };
 

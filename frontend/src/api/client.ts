@@ -50,6 +50,25 @@ export class ApiClient {
     return res.json();
   }
 
+  /** Authenticated request for raw upload bodies and other non-JSON responses. */
+  public async authenticatedFetch(path: string, options: RequestInit = {}): Promise<Response> {
+    const firebaseUser = auth.currentUser;
+    if (!firebaseUser) throw new ApiRequestError('Please sign in to continue.', 401);
+    const headers = new Headers(options.headers);
+    try {
+      headers.set('Authorization', `Bearer ${await firebaseUser.getIdToken()}`);
+    } catch {
+      await signOut(auth).catch(() => {});
+      throw new Error('Your Firebase session could not be refreshed. Please sign in again.');
+    }
+    const response = await fetch(`${BASE_URL}${path}`, { ...options, headers });
+    if (response.status === 401) {
+      await signOut(auth).catch(() => {});
+      throw new ApiRequestError('Your session is no longer valid. Please sign in again.', 401);
+    }
+    return response;
+  }
+
   // Current CloudStore profile (keyed by the authenticated Firebase UID)
   public getMe(): Promise<User> {
     return this.request<User>('/auth/me');
@@ -80,6 +99,20 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify({ email, role }),
     });
+  }
+
+  public getOrganizationRootPermissions(orgId: string): Promise<Array<{ id: string; organizationId: string; granteeType: 'USER' | 'ORGANIZATION'; granteeId: string; permissionLevel: 'VIEW' | 'EDIT' | 'OWNER' }>> {
+    return this.request(`/orgs/${encodeURIComponent(orgId)}/root-permissions`);
+  }
+
+  public grantOrganizationRootPermission(orgId: string, granteeType: 'USER' | 'ORGANIZATION', granteeId: string, permissionLevel: 'VIEW' | 'EDIT' | 'OWNER') {
+    return this.request(`/orgs/${encodeURIComponent(orgId)}/root-permissions`, {
+      method: 'POST', body: JSON.stringify({ granteeType, granteeId, permissionLevel }),
+    });
+  }
+
+  public revokeOrganizationRootPermission(orgId: string, permissionId: string): Promise<{ status: string }> {
+    return this.request(`/orgs/${encodeURIComponent(orgId)}/root-permissions/${encodeURIComponent(permissionId)}`, { method: 'DELETE' });
   }
 
   public updateOrgQuota(orgId: string, storageQuotaBytes: number): Promise<Organization> {

@@ -9,8 +9,11 @@ import {
   AlertTriangle,
   Info,
 } from 'lucide-react';
+import { apiClient } from '../api/client.ts';
 
-const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB S3 minimum part size
+const CHUNK_SIZE = 8 * 1024 * 1024;
+const MAX_PARTS = 10_000;
+const MAX_RETRIES = 3;
 
 interface CompletedPart {
   PartNumber: number;
@@ -77,7 +80,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     setStatus('idle');
     setProgress(0);
     setErrorMessage(null);
-    const chunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
+    const chunks = Math.max(1, Math.ceil(selectedFile.size / CHUNK_SIZE));
     setTotalChunks(chunks);
     completedPartsRef.current = [];
     uploadIdRef.current = null;
@@ -88,7 +91,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
 
   // Step 1: Initiate Multipart Upload via Express / Spring Boot API Gateway
   const initiateUpload = async (fileToUpload: File) => {
-    const res = await fetch('/api/v1/files/upload-init', {
+    const res = await apiClient.authenticatedFetch('/files/upload-init', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -113,7 +116,8 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
 
   // Step 2: Upload Chunk Parts in Parallel or Sequentially
   const uploadChunks = async (fileToUpload: File) => {
-    const totalParts = Math.ceil(fileToUpload.size / CHUNK_SIZE);
+    const totalParts = Math.max(1, Math.ceil(fileToUpload.size / CHUNK_SIZE));
+    if (totalParts > MAX_PARTS) throw new Error('File is too large for multipart upload.');
     startTimeRef.current = Date.now();
 
     for (let partNumber = completedPartsRef.current.length + 1; partNumber <= totalParts; partNumber++) {
@@ -124,7 +128,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
       const chunkBlob = fileToUpload.slice(start, end);
 
       // Get Presigned Part URL
-      const urlRes = await fetch('/api/v1/files/upload-presign-part', {
+      const urlRes = await apiClient.authenticatedFetch('/files/upload-presign-part', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -141,23 +145,34 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
       // Post Chunk directly to S3 Presigned URL or backend storage endpoint
       abortControllerRef.current = new AbortController();
       const isS3Direct = url.startsWith('http://') || url.startsWith('https://');
-      const putRes = await fetch(url, {
-        method: isS3Direct ? 'PUT' : 'POST',
-        body: chunkBlob,
-        signal: abortControllerRef.current.signal,
-      });
+      const uploadRequest = isS3Direct ? fetch : (input: RequestInfo | URL, init?: RequestInit) =>
+        apiClient.authenticatedFetch(String(input).replace(/^\/api\/v1/, ''), init);
+      let putRes: Response | undefined;
+      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+          putRes = await uploadRequest(url, {
+            method: isS3Direct ? 'PUT' : 'POST',
+            body: chunkBlob,
+            signal: abortControllerRef.current.signal,
+          });
+          if (putRes.ok || (putRes.status < 500 && putRes.status !== 429)) break;
+        } catch (error) {
+          if (abortControllerRef.current.signal.aborted || attempt === MAX_RETRIES) throw error;
+        }
+        if (attempt < MAX_RETRIES) await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+      }
+      if (!putRes?.ok) throw new Error(`Failed uploading part ${partNumber}${putRes ? ` (${putRes.status})` : ''}`);
 
-      if (!putRes.ok) throw new Error(`Failed uploading part ${partNumber}`);
-
-      const rawEtag = putRes.headers.get('ETag') || `etag-part-${partNumber}-${Date.now()}`;
+      const rawEtag = putRes.headers.get('ETag');
+      if (isS3Direct && !rawEtag) throw new Error('S3 did not return an ETag. Check the bucket CORS ExposeHeaders configuration.');
       completedPartsRef.current.push({
         PartNumber: partNumber,
-        ETag: rawEtag.replace(/"/g, ''),
+        ETag: (rawEtag || `local-part-${partNumber}`).replace(/"/g, ''),
       });
 
       uploadedBytesRef.current += chunkBlob.size;
       setCurrentChunk(partNumber);
-      const percent = Math.round((partNumber / totalParts) * 100);
+      const percent = fileToUpload.size === 0 ? 100 : Math.round((uploadedBytesRef.current / fileToUpload.size) * 100);
       setProgress(percent);
 
       // Calculate speed
@@ -172,7 +187,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
   // Step 3: Complete Multipart Assembly
   const completeUpload = async () => {
     setStatus('completing');
-    const res = await fetch('/api/v1/files/upload-complete', {
+    const res = await apiClient.authenticatedFetch('/files/upload-complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -198,6 +213,16 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     if (onUploadSuccess) onUploadSuccess();
   };
 
+  const abortSession = async () => {
+    if (!sessionIdRef.current) return;
+    try {
+      await apiClient.authenticatedFetch('/files/upload-abort', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionIdRef.current }),
+      });
+    } catch { /* Keep the original upload error or cancellation visible. */ }
+  };
+
   const startUpload = async () => {
     if (!file) return;
     try {
@@ -217,8 +242,18 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
       }
     } catch (err: any) {
       if (err.name !== 'AbortError') {
+        await abortSession();
+        uploadIdRef.current = null;
+        sessionIdRef.current = null;
+        fileKeyRef.current = null;
+        completedPartsRef.current = [];
+        uploadedBytesRef.current = 0;
+        setProgress(0);
+        setCurrentChunk(0);
         setStatus('error');
         setErrorMessage(err.message || 'Upload error encountered');
+      } else if (!isPausedRef.current) {
+        await abortSession();
       }
     }
   };
@@ -235,6 +270,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
+    void abortSession();
     setFile(null);
     setStatus('idle');
     setProgress(0);

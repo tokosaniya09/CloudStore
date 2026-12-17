@@ -24,6 +24,7 @@ export interface Organization {
   createdAt: string;
   updatedAt: string;
   isPersonal?: boolean;
+  uploadReservedBytes?: number;
 }
 
 export interface OrganizationMember {
@@ -96,6 +97,20 @@ export interface OrganizationRootPermission {
   createdAt: string;
 }
 
+export interface UploadSession {
+  sessionId: string;
+  ownerUid: string;
+  organizationId: string;
+  folderId: string | null;
+  s3UploadId: string;
+  storageKey: string;
+  status: 'active' | 'completing' | 'completed' | 'aborting' | 'aborted' | 'failed' | 'expired';
+  createdAt: string;
+  updatedAt?: string;
+  expiresAt?: string;
+  failureMessage?: string;
+}
+
 export interface PublicShare {
   id: string;
   shareToken: string;
@@ -141,6 +156,7 @@ export interface FileUploadInitRequest {
 }
 
 export interface FileUploadCompleteRequest {
+  reservationId: string;
   uploadId: string;
   s3Key: string;
   fileName: string;
