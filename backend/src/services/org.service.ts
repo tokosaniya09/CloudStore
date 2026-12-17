@@ -12,6 +12,16 @@ export class OrgService {
     const membership = snapshot.data() as OrganizationMember;
     return membership.organizationId === orgId && membership.userId === userId ? membership : undefined;
   }
+  public async getOrganizationsForUser(userId: string): Promise<Organization[]> {
+    const snapshot = await adminFirestore.collection('organizationMembers').where('userId', '==', userId).get();
+    const organizations = await Promise.all(snapshot.docs.map(async (memberDoc) => {
+      const member = memberDoc.data() as OrganizationMember;
+      if (member.userId !== userId || !member.organizationId) return undefined;
+      const org = await adminFirestore.collection('organizations').doc(member.organizationId).get();
+      return org.exists ? org.data() as Organization : undefined;
+    }));
+    return organizations.filter((org): org is Organization => Boolean(org));
+  }
   public getOrganizationById(orgId: string): Organization | undefined {
     return db.organizations.get(orgId);
   }
