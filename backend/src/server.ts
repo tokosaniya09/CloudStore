@@ -123,11 +123,11 @@ async function startServer() {
     res.json(orgService.getOrgMembers(req.params.id));
   });
 
-  app.post('/api/v1/orgs/:id/invite', orgAccess, (req, res) => {
+  app.post('/api/v1/orgs/:id/invite', orgAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { email, role } = req.body;
-      const member = orgService.inviteMember(req.params.id, email, role, actorUserId);
+      const member = await orgService.inviteMember(req.params.id, email, role, actorUserId);
       res.status(201).json(member);
     } catch (err: any) {
       res.status(400).json({ error: err.message });

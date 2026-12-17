@@ -39,18 +39,13 @@ export class OrgService {
       }));
   }
 
-  public inviteMember(orgId: string, email: string, role: OrgRole, actorUserId: string): OrganizationMember {
+  public async inviteMember(orgId: string, email: string, role: OrgRole, actorUserId: string): Promise<OrganizationMember> {
     const org = db.organizations.get(orgId);
     if (!org) throw new Error('Organization not found');
 
     const user = Array.from(db.users.values()).find((u) => u.email.toLowerCase() === email.toLowerCase());
     if (!user) {
       throw new Error(`User with email "${email}" not found in system`);
-    }
-
-    const existing = db.organizationMembers.find((m) => m.organizationId === orgId && m.userId === user.id);
-    if (existing) {
-      throw new Error(`User is already a member of this organization`);
     }
 
     const member: OrganizationMember = {
@@ -60,6 +55,14 @@ export class OrgService {
       joinedAt: new Date().toISOString(),
     };
 
+    const memberRef = adminFirestore.collection('organizationMembers').doc(`${orgId}_${user.id}`);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const existing = await transaction.get(memberRef);
+      if (existing.exists) throw new Error('User is already a member of this organization');
+      transaction.create(memberRef, member);
+    });
+
+    // Update the compatibility cache only after Firestore confirms the write.
     db.organizationMembers.push(member);
 
     kafkaService.publish('org-events-topic', orgId, {
