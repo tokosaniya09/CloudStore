@@ -86,6 +86,16 @@ export interface FilePermission {
   createdAt: string;
 }
 
+export interface OrganizationRootPermission {
+  id: string;
+  organizationId: string;
+  granteeType: GranteeType;
+  granteeId: string;
+  permissionLevel: PermissionLevel;
+  grantedById: string;
+  createdAt: string;
+}
+
 export interface PublicShare {
   id: string;
   shareToken: string;

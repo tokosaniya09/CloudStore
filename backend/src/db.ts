@@ -18,6 +18,7 @@ import {
   FileItem,
   FileVersion,
   FilePermission,
+  OrganizationRootPermission,
   PublicShare,
   AuditLog,
   NotificationItem,
@@ -46,6 +47,7 @@ class DatabaseStore {
   public files: Map<string, FileItem> = new Map();
   public fileVersions: FileVersion[] = [];
   public filePermissions: FilePermission[] = [];
+  public organizationRootPermissions: OrganizationRootPermission[] = [];
   public publicShares: Map<string, PublicShare> = new Map();
   public auditLogs: AuditLog[] = [];
   public notifications: NotificationItem[] = [];
@@ -128,6 +130,9 @@ class DatabaseStore {
       const permissionsSnap = await getDocs(collection(firestoreDb, 'filePermissions'));
       this.filePermissions = permissionsSnap.docs.map((d) => d.data() as FilePermission);
 
+      const rootPermissionsSnap = await getDocs(collection(firestoreDb, 'organizationRootPermissions'));
+      this.organizationRootPermissions = rootPermissionsSnap.docs.map((d) => d.data() as OrganizationRootPermission);
+
       // 6. Fetch Audit Logs
       const auditSnap = await getDocs(collection(firestoreDb, 'auditLogs'));
       if (!auditSnap.empty) {
@@ -190,6 +195,11 @@ class DatabaseStore {
   public async saveFilePermission(permission: FilePermission): Promise<void> {
     await setDoc(doc(firestoreDb, 'filePermissions', permission.id), permission);
     this.filePermissions.push(permission);
+  }
+
+  public async saveOrganizationRootPermission(permission: OrganizationRootPermission): Promise<void> {
+    await setDoc(doc(firestoreDb, 'organizationRootPermissions', permission.id), permission);
+    this.organizationRootPermissions.push(permission);
   }
 
   public async provisionFirebaseUser(firebaseUser: UserRecord): Promise<{

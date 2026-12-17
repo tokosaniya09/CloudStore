@@ -6,6 +6,7 @@ const db = {
   files: new Map<string, FileItem>(),
   folders: new Map<string, Folder>(),
   filePermissions: [] as FilePermission[],
+  organizationRootPermissions: [] as import('../types.js').OrganizationRootPermission[],
 };
 const activeMembers = new Set<string>();
 
@@ -56,6 +57,7 @@ before(() => {
 
 beforeEach(() => {
   db.filePermissions.length = 0;
+  db.organizationRootPermissions.length = 0;
   activeMembers.clear();
 });
 
@@ -123,6 +125,19 @@ test('revoked organization membership no longer provides access', async () => {
   assert.equal(await sharing.getEffectivePermission('alice', undefined, 'parent'), 'EDIT');
   activeMembers.delete('org-1:alice');
   assert.equal(await sharing.getEffectivePermission('alice', undefined, 'parent'), null);
+});
+
+test('root writes require explicit USER or active ORGANIZATION root permission', async () => {
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
+  db.organizationRootPermissions.push({ id: 'root-user', organizationId: 'org', granteeType: 'USER', granteeId: 'alice', permissionLevel: 'EDIT', grantedById: 'owner', createdAt: '' });
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
+  db.organizationRootPermissions.length = 0;
+  db.organizationRootPermissions.push({ id: 'root-org', organizationId: 'org', granteeType: 'ORGANIZATION', granteeId: 'org', permissionLevel: 'EDIT', grantedById: 'owner', createdAt: '' });
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
+  activeMembers.add('org:alice');
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
+  activeMembers.delete('org:alice');
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
 });
 
 const authorizeFileRead = async (userId: string, fileId: string) => {

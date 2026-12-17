@@ -54,7 +54,16 @@ async function startServer() {
     next();
   };
   const uploadSessions = adminFirestore.collection('uploadSessions');
-  const resolveUpload = async (req: Request, res: Response, states: string[]) => {
+  const authorizeUploadTarget = async (userId: string, organizationId: string, folderId: string | null): Promise<boolean> => {
+    if (!db.organizations.has(organizationId)) return false;
+    if (folderId) {
+      const folder = db.folders.get(folderId);
+      if (!folder || folder.organizationId !== organizationId || folder.isDeleted) return false;
+      return ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, undefined, folderId)) || '');
+    }
+    return sharingService.hasOrganizationRootPermission(userId, organizationId, 'EDIT');
+  };
+  const resolveUpload = async (req: Request, res: Response, states: string[], recheckTarget = true) => {
     const sessionId = String(req.body?.sessionId || req.query.sessionId || '');
     if (!sessionId) { res.status(400).json({ error: 'Upload session ID is required.' }); return; }
     const snapshot = await uploadSessions.doc(sessionId).get();
@@ -62,12 +71,17 @@ async function startServer() {
     const session = snapshot.data() as any;
     if (session.ownerUid !== req.authenticatedUser?.uid) { res.status(403).json({ error: 'Upload session owner required.' }); return; }
     if (!states.includes(session.status)) { res.status(409).json({ error: 'Upload session is not valid for this operation.' }); return; }
-    try {
-      const membership = await orgService.getMembership(session.organizationId, req.authenticatedUser!.uid);
-      if (!membership) { res.status(403).json({ error: 'Organization membership required.' }); return; }
-      req.organizationMembership = membership;
-      return { sessionId, session };
-    } catch (error) { res.status(500).json({ error: 'Could not verify organization membership.' }); }
+    if (recheckTarget) {
+      try {
+        const authorized = await authorizeUploadTarget(req.authenticatedUser!.uid, session.organizationId, session.folderId || null);
+        if (!authorized) { res.status(403).json({ error: 'Upload destination permission required.' }); return; }
+      } catch (error) {
+        console.error('Upload destination authorization failed:', error);
+        res.status(500).json({ error: 'Could not verify upload destination permission.' });
+        return;
+      }
+    }
+    return { sessionId, session };
   };
 
   app.use('/api/v1/files/upload-chunk', express.raw({ type: '*/*', limit: '100mb' }));
@@ -197,11 +211,17 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/folders', orgAccess, async (req, res) => {
+  app.post('/api/v1/folders', async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { name, parentId, orgId } = req.body;
-      const folder = await folderService.createFolder(name, parentId || null, orgId || 'org-101', actorUserId);
+      const targetOrgId = parentId ? db.folders.get(parentId)?.organizationId : orgId;
+      if (!targetOrgId || !db.organizations.has(targetOrgId)) return res.status(404).json({ error: 'Organization not found.' });
+      const authorized = parentId
+        ? ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(actorUserId, undefined, parentId)) || '')
+        : await sharingService.hasOrganizationRootPermission(actorUserId, targetOrgId, 'EDIT');
+      if (!authorized) return res.status(403).json({ error: 'Folder creation permission required.' });
+      const folder = await folderService.createFolder(name, parentId || null, targetOrgId, actorUserId);
       res.status(201).json(folder);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -232,16 +252,20 @@ async function startServer() {
 
   // 4. S3 Direct Upload & File Management Routes
   // Upload Initiate
-  app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], orgAccess, async (req, res) => {
+  app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], async (req, res) => {
     try {
-      const { fileName, contentType, size, folderId, orgId } = req.body;
-      const actualOrgId = req.organizationMembership!.organizationId;
+      const { fileName, contentType, folderId, orgId } = req.body;
+      const actorUserId = req.authenticatedUser!.uid;
+      let actualOrgId: string;
       if (folderId) {
-        const folderSnapshot = await adminFirestore.collection('folders').doc(folderId).get();
-        const folder = folderSnapshot.exists ? folderSnapshot.data() : undefined;
-        if (!folder || folder.organizationId !== actualOrgId || folder.isDeleted === true) {
-          return res.status(403).json({ error: 'Folder not found, deleted, or outside this organization.' });
-        }
+        const folder = db.folders.get(folderId);
+        if (!folder || folder.isDeleted) return res.status(404).json({ error: 'Folder not found.' });
+        actualOrgId = folder.organizationId;
+        if (!await authorizeUploadTarget(actorUserId, actualOrgId, folderId)) return res.status(403).json({ error: 'Upload destination permission required.' });
+      } else {
+        actualOrgId = orgId;
+        if (typeof actualOrgId !== 'string' || !db.organizations.has(actualOrgId)) return res.status(404).json({ error: 'Organization not found.' });
+        if (!await authorizeUploadTarget(actorUserId, actualOrgId, null)) return res.status(403).json({ error: 'Organization root permission required.' });
       }
       const s3Key = s3StorageService.buildS3StorageKey(actualOrgId, folderId || null, fileName);
       const initData = await s3StorageService.initiateMultipartUpload(s3Key, contentType || 'application/octet-stream');
@@ -404,6 +428,16 @@ async function startServer() {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileName, size, mimeType, extension, parts } = req.body;
 
+      const existingFile = Array.from(db.files.values()).find((candidate) =>
+        candidate.organizationId === resolved.session.organizationId
+        && candidate.folderId === (resolved.session.folderId || null)
+        && candidate.name.toLowerCase() === String(fileName || 'uploaded_file').toLowerCase()
+        && !candidate.isDeleted);
+      if (existingFile && !['EDIT', 'OWNER'].includes(
+        (await sharingService.getEffectivePermission(actorUserId, existingFile.id)) || '')) {
+        throw new Error('Edit permission on the existing file is required to create a new version.');
+      }
+
       const file = await fileService.completeFileUpload(actorUserId, {
         uploadId: resolved.session.s3UploadId,
         s3Key: resolved.session.storageKey,
@@ -430,7 +464,7 @@ async function startServer() {
   // Abort Upload
   app.post(['/api/v1/files/upload-abort', '/api/upload/abort'], async (req, res) => {
     try {
-      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      const resolved = await resolveUpload(req, res, ['active'], false); if (!resolved) return;
       await s3StorageService.abortMultipartUpload(resolved.session.storageKey, resolved.session.s3UploadId);
       await uploadSessions.doc(resolved.sessionId).update({ status: 'aborted', abortedAt: new Date().toISOString() });
       res.json({ status: 'aborted', message: 'Multipart upload aborted' });

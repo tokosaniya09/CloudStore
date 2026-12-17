@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { FilePermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
+import { FilePermission, OrganizationRootPermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
 import { kafkaService } from './kafka.service.ts';
 import { orgService } from './org.service.ts';
 
@@ -60,6 +60,19 @@ export class SharingService {
       this.getEffectivePermission(userId, resourceType === 'FILE' ? resource.id : undefined,
         resourceType === 'FOLDER' ? resource.id : undefined)));
     return resources.filter((_resource, index) => permissions[index] !== null);
+  }
+
+  public async hasOrganizationRootPermission(userId: string, organizationId: string, minimum: PermissionLevel): Promise<boolean> {
+    const precedence: Record<PermissionLevel, number> = { VIEW: 1, EDIT: 2, OWNER: 3 };
+    const relevant = db.organizationRootPermissions.filter((permission) => permission.organizationId === organizationId
+      && permission.permissionLevel && (permission.granteeType === 'USER'
+        ? permission.granteeId === userId
+        : permission.granteeType === 'ORGANIZATION' && permission.granteeId === organizationId));
+    for (const permission of relevant) {
+      if (permission.granteeType === 'ORGANIZATION' && !(await orgService.getMembership(organizationId, userId))) continue;
+      if (precedence[permission.permissionLevel] >= precedence[minimum]) return true;
+    }
+    return false;
   }
 
   /**
