@@ -317,91 +317,33 @@ async function startServer() {
     return map[ext] || 'application/octet-stream';
   };
 
-  const generateFallbackBuffer = (filename: string, defaultMime: string): { buffer: Buffer; mime: string } => {
-    const ext = filename.split('.').pop()?.toLowerCase() || '';
-    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
-  <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#334155" stroke-width="1" opacity="0.3"/>
-    </pattern>
-  </defs>
-  <rect width="800" height="600" fill="url(#g)"/>
-  <rect width="800" height="600" fill="url(#grid)"/>
-  <circle cx="400" cy="240" r="70" fill="#3b82f6" fill-opacity="0.15" stroke="#3b82f6" stroke-width="2"/>
-  <path d="M 370 260 L 390 230 L 410 250 L 430 220 L 450 260 Z" fill="#60a5fa" fill-opacity="0.8"/>
-  <circle cx="380" cy="210" r="10" fill="#fbbf24"/>
-  <text x="400" y="360" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="24" font-weight="bold" text-anchor="middle">${filename}</text>
-  <text x="400" y="395" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="14" text-anchor="middle">CloudStore Document Preview • ${ext.toUpperCase()} Media</text>
-</svg>`;
-      return { buffer: Buffer.from(svg), mime: 'image/svg+xml' };
-    }
-
-    if (ext === 'pdf') {
-      const pdfContent = `%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
-4 0 obj << /Length 260 >> stream
-BT
-/F1 22 Tf
-50 720 Td
-(${filename.replace(/[()\\]/g, '')}) Tj
-/F1 12 Tf
-0 -36 Td
-(CloudStore Enterprise Document Viewer) Tj
-0 -24 Td
-(File securely stored and indexed in CloudStore storage engine.) Tj
-0 -20 Td
-(All pages, revisions, and metadata verified successfully.) Tj
-ET
-endstream endobj
-5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
-xref
-0 6
-0000000000 65535 f 
-0000000010 00000 n 
-0000000060 00000 n 
-0000000117 00000 n 
-0000000234 00000 n 
-0000000546 00000 n 
-trailer << /Size 6 /Root 1 0 R >>
-startxref
-615
-%%EOF`;
-      return { buffer: Buffer.from(pdfContent), mime: 'application/pdf' };
-    }
-
-    return {
-      buffer: Buffer.from(`=== CloudStore Enterprise Document ===\nFile: ${filename}\nStatus: Verified\nTimestamp: ${new Date().toISOString()}\n`),
-      mime: defaultMime,
-    };
-  };
-
   // Stream File Content
-  app.get(['/api/v1/files/content', '/api/files/content'], orgAccess, (req, res) => {
-    const key = (req.query.key as string) || '';
-    const filename = (req.query.filename as string) || 'download';
+  app.get(['/api/v1/files/content', '/api/files/content'], async (req, res) => {
+    const fileId = String(req.query.fileId || '');
+    if (!fileId) return res.status(404).json({ error: 'File not found.' });
+    try {
+      const snapshot = await adminFirestore.collection('files').doc(fileId).get();
+      if (!snapshot.exists) return res.status(404).json({ error: 'File not found.' });
+      const file = snapshot.data() as { id: string; name: string; organizationId: string; s3StorageKey: string; isDeleted: boolean };
+      if (!file || file.id !== fileId || file.isDeleted || !file.s3StorageKey) return res.status(404).json({ error: 'File not found.' });
+      const membership = await orgService.getMembership(file.organizationId, req.authenticatedUser!.uid);
+      if (!membership) return res.status(403).json({ error: 'Access denied.' });
+      const filename = file.name;
     const isDownload = req.query.download === 'true';
     let mimeType = getFileMimeType(filename);
-    const buf = localStorageManager.getFileBuffer(key);
+      const buf = localStorageManager.getFileBuffer(file.s3StorageKey);
 
     const disposition = isDownload ? 'attachment' : 'inline';
     res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(filename)}"`);
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
-    if (buf && buf.length > 0) {
+      if (!buf || buf.length === 0) return res.status(404).json({ error: 'File content unavailable.' });
       res.setHeader('Content-Type', mimeType);
       res.send(buf);
-    } else {
-      const fallback = generateFallbackBuffer(filename, mimeType);
-      res.setHeader('Content-Type', fallback.mime);
-      res.send(fallback.buffer);
+    } catch (error) {
+      console.error('File content retrieval failed:', error);
+      res.status(500).json({ error: 'Could not retrieve file content.' });
     }
   });
 

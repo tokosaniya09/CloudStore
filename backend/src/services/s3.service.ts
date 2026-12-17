@@ -192,7 +192,8 @@ export class S3StorageService {
     s3Key: string,
     originalFileName: string,
     isDownload: boolean = false,
-    expirationMinutes: number = 60
+    expirationMinutes: number = 60,
+    fileId?: string
   ): Promise<string> {
     if (this.isUsingAwsS3() && this.s3Client) {
       const disposition = isDownload ? 'attachment' : 'inline';
@@ -207,10 +208,9 @@ export class S3StorageService {
     }
 
     // Fallback: Local content endpoint
-    const encodedKey = encodeURIComponent(s3Key);
     const encodedName = encodeURIComponent(originalFileName);
     const downloadQuery = isDownload ? '&download=true' : '';
-    return `/api/v1/files/content?key=${encodedKey}&filename=${encodedName}${downloadQuery}`;
+    return `/api/v1/files/content?fileId=${encodeURIComponent(fileId || '')}&filename=${encodedName}${downloadQuery}`;
   }
 
   // Initiate Multipart Upload

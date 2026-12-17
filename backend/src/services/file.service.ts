@@ -169,7 +169,7 @@ export class FileService {
       details: { fileName: file.name, version: file.currentVersionNumber },
     });
 
-    return await s3StorageService.generatePreSignedDownloadUrl(file.s3StorageKey, file.name, isDownload, 60);
+    return await s3StorageService.generatePreSignedDownloadUrl(file.s3StorageKey, file.name, isDownload, 60, file.id);
   }
 
   /**
