@@ -80,8 +80,9 @@ export class OrgService {
   }
 
   public async updateStorageQuota(orgId: string, newQuotaBytes: number, actorUserId: string): Promise<Organization> {
-    const org = db.organizations.get(orgId);
-    if (!org) throw new Error('Organization not found');
+    const currentOrg = db.organizations.get(orgId);
+    if (!currentOrg) throw new Error('Organization not found');
+    const org = { ...currentOrg };
 
     const oldQuota = org.storageQuotaBytes;
     org.storageQuotaBytes = newQuotaBytes;
