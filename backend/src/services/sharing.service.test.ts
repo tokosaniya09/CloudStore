@@ -9,19 +9,20 @@ const db = {
 };
 const activeMembers = new Set<string>();
 
-mock.module(import.meta.resolve('../db.js'), { exports: { db } });
+mock.module(import.meta.resolve('../db.js'), { namedExports: { db } });
 mock.module(import.meta.resolve('./org.service.ts'), {
-  exports: {
+  namedExports: {
     orgService: {
       getMembership: async (orgId: string, userId: string) =>
         activeMembers.has(`${orgId}:${userId}`) ? { organizationId: orgId, userId, orgRole: 'MEMBER', joinedAt: '' } : undefined,
     },
   },
 });
-mock.module(import.meta.resolve('./kafka.service.ts'), { exports: { kafkaService: { publish: () => undefined } } });
+mock.module(import.meta.resolve('./kafka.service.ts'), { namedExports: { kafkaService: { publish: () => undefined } } });
 
 const { SharingService } = await import('./sharing.service.ts');
 const sharing = new SharingService();
+const { requireFilePermission } = await import('../middleware/file-permission.middleware.ts');
 
 const folder = (id: string, parentId: string | null = null, ownerId = 'owner'): Folder => ({
   id, name: id, parentId, organizationId: 'org', ownerId,
@@ -122,4 +123,48 @@ test('revoked organization membership no longer provides access', async () => {
   assert.equal(await sharing.getEffectivePermission('alice', undefined, 'parent'), 'EDIT');
   activeMembers.delete('org-1:alice');
   assert.equal(await sharing.getEffectivePermission('alice', undefined, 'parent'), null);
+});
+
+const authorizeFileRead = async (userId: string, fileId: string) => {
+  let statusCode = 200;
+  let nextCalled = false;
+  const response = {
+    status(code: number) { statusCode = code; return this; },
+    json(_body: unknown) { return this; },
+  };
+  await requireFilePermission('VIEW')(
+    { params: { id: fileId }, query: {}, authenticatedUser: { uid: userId } } as never,
+    response as never,
+    () => { nextCalled = true; },
+  );
+  return { statusCode, nextCalled };
+};
+
+test('file owner and users with VIEW, EDIT, or OWNER can read', async () => {
+  assert.deepEqual(await authorizeFileRead('owner', 'parent-file'), { statusCode: 200, nextCalled: true });
+  for (const level of ['VIEW', 'EDIT', 'OWNER'] as const) {
+    db.filePermissions.push({ ...permission('parent-file', 'USER', 'alice', level), fileId: 'parent-file', folderId: null });
+    assert.deepEqual(await authorizeFileRead('alice', 'parent-file'), { statusCode: 200, nextCalled: true });
+  }
+});
+
+test('users without permission and organization membership alone are denied', async () => {
+  assert.deepEqual(await authorizeFileRead('alice', 'parent-file'), { statusCode: 403, nextCalled: false });
+  activeMembers.add('org:alice');
+  assert.deepEqual(await authorizeFileRead('alice', 'parent-file'), { statusCode: 403, nextCalled: false });
+});
+
+test('active organization and external USER grants permit reads', async () => {
+  db.filePermissions.push(permission('parent', 'ORGANIZATION', 'org', 'VIEW'));
+  activeMembers.add('org:member');
+  assert.deepEqual(await authorizeFileRead('member', 'parent-file'), { statusCode: 200, nextCalled: true });
+  assert.deepEqual(await authorizeFileRead('external', 'parent-file'), { statusCode: 403, nextCalled: false });
+  db.filePermissions.push({ ...permission('parent-file', 'USER', 'external', 'VIEW'), fileId: 'parent-file', folderId: null });
+  assert.deepEqual(await authorizeFileRead('external', 'parent-file'), { statusCode: 200, nextCalled: true });
+  activeMembers.delete('org:member');
+  assert.deepEqual(await authorizeFileRead('member', 'parent-file'), { statusCode: 403, nextCalled: false });
+});
+
+test('missing files return 404', async () => {
+  assert.deepEqual(await authorizeFileRead('alice', 'missing-file'), { statusCode: 404, nextCalled: false });
 });

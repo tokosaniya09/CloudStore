@@ -16,6 +16,7 @@ import { adminAuth } from './lib/firebase-admin.ts';
 import { adminFirestore } from './lib/firebase-admin.ts';
 import { randomUUID } from 'crypto';
 import { requireOrganizationMembership } from './middleware/organization.middleware.ts';
+import { requireFilePermission } from './middleware/file-permission.middleware.ts';
 
 async function startServer() {
   await db.init();
@@ -339,7 +340,7 @@ async function startServer() {
   };
 
   // Stream File Content
-  app.get(['/api/v1/files/content', '/api/files/content'], async (req, res) => {
+  app.get(['/api/v1/files/content', '/api/files/content'], requireFilePermission('VIEW'), async (req, res) => {
     const fileId = String(req.query.fileId || '');
     if (!fileId) return res.status(404).json({ error: 'File not found.' });
     try {
@@ -347,8 +348,6 @@ async function startServer() {
       if (!snapshot.exists) return res.status(404).json({ error: 'File not found.' });
       const file = snapshot.data() as { id: string; name: string; organizationId: string; s3StorageKey: string; isDeleted: boolean };
       if (!file || file.id !== fileId || file.isDeleted || !file.s3StorageKey) return res.status(404).json({ error: 'File not found.' });
-      const membership = await orgService.getMembership(file.organizationId, req.authenticatedUser!.uid);
-      if (!membership) return res.status(403).json({ error: 'Access denied.' });
       const filename = file.name;
     const isDownload = req.query.download === 'true';
     let mimeType = getFileMimeType(filename);
@@ -440,7 +439,7 @@ async function startServer() {
   });
 
   // Get File Versions & Rollback
-  app.get('/api/v1/files/:id/versions', fileAccess, (req, res) => {
+  app.get('/api/v1/files/:id/versions', requireFilePermission('VIEW'), (req, res) => {
     res.json(fileService.getFileVersions(req.params.id));
   });
 
@@ -456,7 +455,7 @@ async function startServer() {
   });
 
   // Pre-Signed Download URL
-  app.get('/api/v1/files/:id/download', fileAccess, async (req, res) => {
+  app.get('/api/v1/files/:id/download', requireFilePermission('VIEW'), async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const isDownload = req.query.download === 'true';
