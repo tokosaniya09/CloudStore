@@ -235,6 +235,13 @@ export class S3StorageService {
     return { uploadId, key: s3Key };
   }
 
+  public async abortMultipartUpload(s3Key: string, uploadId: string): Promise<void> {
+    if (this.isUsingAwsS3() && this.s3Client) {
+      const { AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3');
+      await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }));
+    }
+  }
+
   // Presign Multipart Chunk
   public async presignMultipartChunk(
     req: ChunkPresignRequest,

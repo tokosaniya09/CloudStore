@@ -13,6 +13,8 @@ import { redisCache } from './services/redis.service.ts';
 import { db } from './db.js';
 import { requireFirebaseAuth } from './middleware/auth.middleware.ts';
 import { adminAuth } from './lib/firebase-admin.ts';
+import { adminFirestore } from './lib/firebase-admin.ts';
+import { randomUUID } from 'crypto';
 import { requireOrganizationMembership } from './middleware/organization.middleware.ts';
 
 async function startServer() {
@@ -29,6 +31,22 @@ async function startServer() {
     if (file && folder && file.organizationId !== folder.organizationId) return undefined;
     return file?.organizationId || folder?.organizationId;
   });
+  const uploadSessions = adminFirestore.collection('uploadSessions');
+  const resolveUpload = async (req: Request, res: Response, states: string[]) => {
+    const sessionId = String(req.body?.sessionId || req.query.sessionId || '');
+    if (!sessionId) { res.status(400).json({ error: 'Upload session ID is required.' }); return; }
+    const snapshot = await uploadSessions.doc(sessionId).get();
+    if (!snapshot.exists) { res.status(404).json({ error: 'Upload session not found.' }); return; }
+    const session = snapshot.data() as any;
+    if (session.ownerUid !== req.authenticatedUser?.uid) { res.status(403).json({ error: 'Upload session owner required.' }); return; }
+    if (!states.includes(session.status)) { res.status(409).json({ error: 'Upload session is not valid for this operation.' }); return; }
+    try {
+      const membership = await orgService.getMembership(session.organizationId, req.authenticatedUser!.uid);
+      if (!membership) { res.status(403).json({ error: 'Organization membership required.' }); return; }
+      req.organizationMembership = membership;
+      return { sessionId, session };
+    } catch (error) { res.status(500).json({ error: 'Could not verify organization membership.' }); }
+  };
 
   app.use('/api/v1/files/upload-chunk', express.raw({ type: '*/*', limit: '100mb' }));
   app.use('/api/upload/chunk', express.raw({ type: '*/*', limit: '100mb' }));
@@ -189,14 +207,19 @@ async function startServer() {
   app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], orgAccess, async (req, res) => {
     try {
       const { fileName, contentType, size, folderId, orgId } = req.body;
-      const s3Key = s3StorageService.buildS3StorageKey(orgId || 'org-101', folderId || null, fileName);
+      const actualOrgId = req.organizationMembership!.organizationId;
+      if (folderId && db.folders.get(folderId)?.organizationId !== actualOrgId) return res.status(403).json({ error: 'Folder does not belong to this organization.' });
+      const s3Key = s3StorageService.buildS3StorageKey(actualOrgId, folderId || null, fileName);
       const initData = await s3StorageService.initiateMultipartUpload(s3Key, contentType || 'application/octet-stream');
+      const sessionId = randomUUID();
+      await uploadSessions.doc(sessionId).create({ sessionId, ownerUid: req.authenticatedUser!.uid, organizationId: actualOrgId, folderId: folderId || null, s3UploadId: initData.uploadId, storageKey: s3Key, status: 'active', createdAt: new Date().toISOString() });
       const presignedPutUrl = await s3StorageService.generatePreSignedUploadUrl(s3Key, contentType || 'application/octet-stream', 15);
       
       res.json({
+        sessionId,
         uploadId: initData.uploadId,
         key: initData.key,
-        presignedPutUrl,
+        presignedPutUrl: s3StorageService.isUsingAwsS3() ? presignedPutUrl : `/api/v1/files/upload-binary?sessionId=${sessionId}`,
         s3Key,
       });
     } catch (err: any) {
@@ -205,12 +228,16 @@ async function startServer() {
   });
 
   // Presign Part
-  app.all(['/api/v1/files/upload-presign-part', '/api/upload/presign-part'], orgAccess, async (req, res) => {
+  app.all(['/api/v1/files/upload-presign-part', '/api/upload/presign-part'], async (req, res) => {
     try {
-      const uploadId = req.body?.uploadId || req.query.uploadId;
-      const key = req.body?.key || req.query.key;
+      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      const uploadId = resolved.session.s3UploadId;
+      const key = resolved.session.storageKey;
+      if ((req.body?.key || req.query.key) && (req.body?.key || req.query.key) !== key) return res.status(400).json({ error: 'Storage key mismatch.' });
+      if ((req.body?.uploadId || req.query.uploadId) && (req.body?.uploadId || req.query.uploadId) !== uploadId) return res.status(400).json({ error: 'Upload ID mismatch.' });
       const partNumber = req.body?.partNumber || req.query.partNumber;
       const presign = await s3StorageService.presignMultipartChunk({ uploadId, s3Key: key, partNumber: Number(partNumber) });
+      if (!s3StorageService.isUsingAwsS3()) presign.url += `&sessionId=${encodeURIComponent(resolved.sessionId)}`;
       res.json(presign);
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -218,9 +245,11 @@ async function startServer() {
   });
 
   // Receive Chunk Data Endpoint
-  app.all(['/api/v1/files/upload-chunk', '/api/upload/chunk'], orgAccess, (req, res) => {
+  app.all(['/api/v1/files/upload-chunk', '/api/upload/chunk'], async (req, res) => {
     try {
-      const uploadId = (req.query.uploadId as string) || req.body?.uploadId || 'default';
+      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      const uploadId = resolved.session.s3UploadId;
+      if (req.query.key && req.query.key !== resolved.session.storageKey) return res.status(400).json({ error: 'Storage key mismatch.' });
       const partNumber = Number(req.query.partNumber || req.body?.partNumber || 1);
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body?.chunkData || '', 'base64');
       localStorageManager.saveChunk(uploadId, partNumber, buf);
@@ -231,9 +260,11 @@ async function startServer() {
   });
 
   // Receive Binary File Endpoint
-  app.all(['/api/v1/files/upload-binary', '/api/upload/binary'], orgAccess, (req, res) => {
+  app.all(['/api/v1/files/upload-binary', '/api/upload/binary'], async (req, res) => {
     try {
-      const key = (req.query.key as string) || 'default_key';
+      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      const key = resolved.session.storageKey;
+      if (req.query.key && req.query.key !== key) return res.status(400).json({ error: 'Storage key mismatch.' });
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
       localStorageManager.saveFileBuffer(key, buf);
       res.json({ status: 'ok', key });
@@ -380,22 +411,26 @@ startxref
   });
 
   // Complete Upload
-  app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], orgAccess, async (req, res) => {
+  app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], async (req, res) => {
     try {
+      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
       const actorUserId = req.authenticatedUser!.uid;
-      const { uploadId, key, fileName, size, mimeType, extension, folderId, orgId, parts } = req.body;
+      const { fileName, size, mimeType, extension, parts } = req.body;
+      if ((req.body.key && req.body.key !== resolved.session.storageKey) || (req.body.uploadId && req.body.uploadId !== resolved.session.s3UploadId)) return res.status(400).json({ error: 'Upload identifiers do not match session.' });
 
       const file = await fileService.completeFileUpload(actorUserId, {
-        uploadId,
-        s3Key: key,
-        fileName: fileName || key.split('_').slice(1).join('_') || 'uploaded_file',
+        uploadId: resolved.session.s3UploadId,
+        s3Key: resolved.session.storageKey,
+        fileName: fileName || 'uploaded_file',
         extension: extension || (fileName ? fileName.split('.').pop() : 'dat'),
         mimeType: mimeType || 'application/octet-stream',
         sizeBytes: Number(size) || 1024,
-        folderId: folderId || null,
-        orgId: orgId || 'org-101',
+        folderId: resolved.session.folderId || null,
+        orgId: resolved.session.organizationId,
         parts: parts || [],
       });
+
+      await uploadSessions.doc(resolved.sessionId).update({ status: 'completed', completedAt: new Date().toISOString() });
 
       res.status(201).json({ status: 'completed', file });
     } catch (err: any) {
@@ -404,8 +439,13 @@ startxref
   });
 
   // Abort Upload
-  app.post(['/api/v1/files/upload-abort', '/api/upload/abort'], orgAccess, (req, res) => {
-    res.json({ status: 'aborted', message: 'Multipart upload aborted in S3' });
+  app.post(['/api/v1/files/upload-abort', '/api/upload/abort'], async (req, res) => {
+    try {
+      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      await s3StorageService.abortMultipartUpload(resolved.session.storageKey, resolved.session.s3UploadId);
+      await uploadSessions.doc(resolved.sessionId).update({ status: 'aborted', abortedAt: new Date().toISOString() });
+      res.json({ status: 'aborted', message: 'Multipart upload aborted' });
+    } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
 
   // Search Files

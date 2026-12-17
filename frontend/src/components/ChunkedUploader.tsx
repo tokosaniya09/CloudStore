@@ -42,6 +42,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
   const abortControllerRef = useRef<AbortController | null>(null);
   const completedPartsRef = useRef<CompletedPart[]>([]);
   const uploadIdRef = useRef<string | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
   const fileKeyRef = useRef<string | null>(null);
   const isPausedRef = useRef<boolean>(false);
   const startTimeRef = useRef<number>(0);
@@ -80,6 +81,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     setTotalChunks(chunks);
     completedPartsRef.current = [];
     uploadIdRef.current = null;
+    sessionIdRef.current = null;
     fileKeyRef.current = null;
     uploadedBytesRef.current = 0;
   };
@@ -105,6 +107,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
 
     const data = await res.json();
     uploadIdRef.current = data.uploadId;
+    sessionIdRef.current = data.sessionId;
     fileKeyRef.current = data.s3Key || data.key;
   };
 
@@ -126,6 +129,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           uploadId: uploadIdRef.current,
+          sessionId: sessionIdRef.current,
           key: fileKeyRef.current,
           partNumber,
         }),
@@ -173,6 +177,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         uploadId: uploadIdRef.current,
+        sessionId: sessionIdRef.current,
         key: fileKeyRef.current,
         fileName: file?.name,
         size: file?.size,
@@ -235,6 +240,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     setProgress(0);
     completedPartsRef.current = [];
     uploadIdRef.current = null;
+    sessionIdRef.current = null;
   };
 
   return (
