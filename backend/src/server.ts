@@ -13,11 +13,22 @@ import { redisCache } from './services/redis.service.ts';
 import { db } from './db.js';
 import { requireFirebaseAuth } from './middleware/auth.middleware.ts';
 import { adminAuth } from './lib/firebase-admin.ts';
+import { requireOrganizationMembership } from './middleware/organization.middleware.ts';
 
 async function startServer() {
   await db.init();
   const app = express();
   const PORT = 3000;
+
+  const orgAccess = requireOrganizationMembership((req) => (req.params.id || req.query.orgId || req.body?.orgId) as string | undefined);
+  const fileAccess = requireOrganizationMembership((req) => db.files.get(req.params.id)?.organizationId);
+  const folderAccess = requireOrganizationMembership((req) => db.folders.get(req.params.id)?.organizationId);
+  const fileOrFolderAccess = requireOrganizationMembership((req) => {
+    const file = req.body?.fileId ? db.files.get(req.body.fileId) : undefined;
+    const folder = req.body?.folderId ? db.folders.get(req.body.folderId) : undefined;
+    if (file && folder && file.organizationId !== folder.organizationId) return undefined;
+    return file?.organizationId || folder?.organizationId;
+  });
 
   app.use('/api/v1/files/upload-chunk', express.raw({ type: '*/*', limit: '100mb' }));
   app.use('/api/upload/chunk', express.raw({ type: '*/*', limit: '100mb' }));
@@ -98,21 +109,21 @@ async function startServer() {
   });
 
   // 2. Organization Routes
-  app.get('/api/v1/orgs', (req, res) => {
-    res.json(orgService.getAllOrganizations());
+  app.get('/api/v1/orgs', async (req, res, next) => {
+    try { res.json(await orgService.getOrganizationsForUser(req.authenticatedUser!.uid)); } catch (error) { next(error); }
   });
 
-  app.get('/api/v1/orgs/:id', (req, res) => {
+  app.get('/api/v1/orgs/:id', orgAccess, (req, res) => {
     const org = orgService.getOrganizationById(req.params.id);
     if (!org) return res.status(404).json({ error: 'Organization not found' });
     res.json(org);
   });
 
-  app.get('/api/v1/orgs/:id/members', (req, res) => {
+  app.get('/api/v1/orgs/:id/members', orgAccess, (req, res) => {
     res.json(orgService.getOrgMembers(req.params.id));
   });
 
-  app.post('/api/v1/orgs/:id/invite', (req, res) => {
+  app.post('/api/v1/orgs/:id/invite', orgAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { email, role } = req.body;
@@ -123,7 +134,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/v1/orgs/:id/quota', (req, res) => {
+  app.patch('/api/v1/orgs/:id/quota', orgAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { storageQuotaBytes } = req.body;
@@ -135,12 +146,12 @@ async function startServer() {
   });
 
   // 3. Folder Routes (Materialized Path Pattern)
-  app.get('/api/v1/folders', (req, res) => {
+  app.get('/api/v1/folders', orgAccess, (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
     res.json(folderService.getFoldersInOrg(orgId));
   });
 
-  app.post('/api/v1/folders', (req, res) => {
+  app.post('/api/v1/folders', orgAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { name, parentId, orgId } = req.body;
@@ -151,7 +162,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/folders/:id/move', (req, res) => {
+  app.post('/api/v1/folders/:id/move', folderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { targetParentId, orgId } = req.body;
@@ -162,7 +173,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/v1/folders/:id', (req, res) => {
+  app.delete('/api/v1/folders/:id', folderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
@@ -175,7 +186,7 @@ async function startServer() {
 
   // 4. S3 Direct Upload & File Management Routes
   // Upload Initiate
-  app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], async (req, res) => {
+  app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], orgAccess, async (req, res) => {
     try {
       const { fileName, contentType, size, folderId, orgId } = req.body;
       const s3Key = s3StorageService.buildS3StorageKey(orgId || 'org-101', folderId || null, fileName);
@@ -194,7 +205,7 @@ async function startServer() {
   });
 
   // Presign Part
-  app.all(['/api/v1/files/upload-presign-part', '/api/upload/presign-part'], async (req, res) => {
+  app.all(['/api/v1/files/upload-presign-part', '/api/upload/presign-part'], orgAccess, async (req, res) => {
     try {
       const uploadId = req.body?.uploadId || req.query.uploadId;
       const key = req.body?.key || req.query.key;
@@ -207,7 +218,7 @@ async function startServer() {
   });
 
   // Receive Chunk Data Endpoint
-  app.all(['/api/v1/files/upload-chunk', '/api/upload/chunk'], (req, res) => {
+  app.all(['/api/v1/files/upload-chunk', '/api/upload/chunk'], orgAccess, (req, res) => {
     try {
       const uploadId = (req.query.uploadId as string) || req.body?.uploadId || 'default';
       const partNumber = Number(req.query.partNumber || req.body?.partNumber || 1);
@@ -220,7 +231,7 @@ async function startServer() {
   });
 
   // Receive Binary File Endpoint
-  app.all(['/api/v1/files/upload-binary', '/api/upload/binary'], (req, res) => {
+  app.all(['/api/v1/files/upload-binary', '/api/upload/binary'], orgAccess, (req, res) => {
     try {
       const key = (req.query.key as string) || 'default_key';
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
@@ -335,7 +346,7 @@ startxref
   };
 
   // Stream File Content
-  app.get(['/api/v1/files/content', '/api/files/content'], (req, res) => {
+  app.get(['/api/v1/files/content', '/api/files/content'], orgAccess, (req, res) => {
     const key = (req.query.key as string) || '';
     const filename = (req.query.filename as string) || 'download';
     const isDownload = req.query.download === 'true';
@@ -369,7 +380,7 @@ startxref
   });
 
   // Complete Upload
-  app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], async (req, res) => {
+  app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], orgAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { uploadId, key, fileName, size, mimeType, extension, folderId, orgId, parts } = req.body;
@@ -393,23 +404,23 @@ startxref
   });
 
   // Abort Upload
-  app.post(['/api/v1/files/upload-abort', '/api/upload/abort'], (req, res) => {
+  app.post(['/api/v1/files/upload-abort', '/api/upload/abort'], orgAccess, (req, res) => {
     res.json({ status: 'aborted', message: 'Multipart upload aborted in S3' });
   });
 
   // Search Files
-  app.get('/api/v1/files/search', (req, res) => {
+  app.get('/api/v1/files/search', orgAccess, (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
     const query = (req.query.query as string) || '';
     res.json(fileService.searchFiles(orgId, query));
   });
 
   // Get File Versions & Rollback
-  app.get('/api/v1/files/:id/versions', (req, res) => {
+  app.get('/api/v1/files/:id/versions', fileAccess, (req, res) => {
     res.json(fileService.getFileVersions(req.params.id));
   });
 
-  app.post('/api/v1/files/:id/rollback', (req, res) => {
+  app.post('/api/v1/files/:id/rollback', fileAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { versionNumber } = req.body;
@@ -421,7 +432,7 @@ startxref
   });
 
   // Pre-Signed Download URL
-  app.get('/api/v1/files/:id/download', async (req, res) => {
+  app.get('/api/v1/files/:id/download', fileAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const isDownload = req.query.download === 'true';
@@ -433,7 +444,7 @@ startxref
   });
 
   // Delete & Restore File
-  app.delete('/api/v1/files/:id', (req, res) => {
+  app.delete('/api/v1/files/:id', fileAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       fileService.deleteFile(req.params.id, actorUserId);
@@ -443,7 +454,7 @@ startxref
     }
   });
 
-  app.delete('/api/v1/files/:id/permanent', async (req, res) => {
+  app.delete('/api/v1/files/:id/permanent', fileAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       await fileService.permanentDeleteFile(req.params.id, actorUserId);
@@ -453,7 +464,7 @@ startxref
     }
   });
 
-  app.post('/api/v1/files/:id/restore', (req, res) => {
+  app.post('/api/v1/files/:id/restore', fileAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       fileService.restoreFile(req.params.id, actorUserId);
@@ -464,7 +475,7 @@ startxref
   });
 
   // Folder Restore & Permanent Delete
-  app.post('/api/v1/folders/:id/restore', (req, res) => {
+  app.post('/api/v1/folders/:id/restore', folderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || (req.body.orgId as string) || 'org-101';
@@ -475,7 +486,7 @@ startxref
     }
   });
 
-  app.delete('/api/v1/folders/:id/permanent', (req, res) => {
+  app.delete('/api/v1/folders/:id/permanent', folderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || 'org-101';
@@ -487,7 +498,7 @@ startxref
   });
 
   // Trash collection & Empty Trash
-  app.get('/api/v1/trash', (req, res) => {
+  app.get('/api/v1/trash', orgAccess, (req, res) => {
     try {
       const orgId = (req.query.orgId as string) || 'org-101';
       const files = fileService.getTrashFiles(orgId);
@@ -498,7 +509,7 @@ startxref
     }
   });
 
-  app.post('/api/v1/trash/empty', async (req, res) => {
+  app.post('/api/v1/trash/empty', orgAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const orgId = (req.query.orgId as string) || (req.body.orgId as string) || 'org-101';
@@ -510,7 +521,7 @@ startxref
   });
 
   // 5. Sharing Routes
-  app.post('/api/v1/sharing/grant', (req, res) => {
+  app.post('/api/v1/sharing/grant', fileOrFolderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, granteeType, granteeId, permissionLevel } = req.body;
@@ -528,7 +539,7 @@ startxref
     }
   });
 
-  app.post('/api/v1/sharing/public', (req, res) => {
+  app.post('/api/v1/sharing/public', fileOrFolderAccess, (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, permissionLevel, expiresInDays, maxDownloads } = req.body;
@@ -575,7 +586,7 @@ startxref
   });
 
   // 6. Audit & Notification Routes
-  app.get('/api/v1/audit/logs', (req, res) => {
+  app.get('/api/v1/audit/logs', orgAccess, (req, res) => {
     const { actorId, action, limit } = req.query;
     res.json(auditService.getAuditLogs(actorId as string, action as string, limit ? Number(limit) : 50));
   });
@@ -591,7 +602,7 @@ startxref
   });
 
   // 7. Analytics Dashboard Route
-  app.get('/api/v1/analytics/summary', (req, res) => {
+  app.get('/api/v1/analytics/summary', orgAccess, (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
     const org = db.organizations.get(orgId);
     const files = Array.from(db.files.values()).filter((f) => f.organizationId === orgId && !f.isDeleted);
