@@ -524,11 +524,11 @@ async function startServer() {
   });
 
   // 5. Sharing Routes
-  app.post('/api/v1/sharing/grant', fileOrFolderAccess, (req, res) => {
+  app.post('/api/v1/sharing/grant', fileOrFolderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, granteeType, granteeId, permissionLevel } = req.body;
-      const perm = sharingService.grantPermission(
+      const perm = await sharingService.grantPermission(
         fileId || null,
         folderId || null,
         granteeType,
@@ -538,7 +538,8 @@ async function startServer() {
       );
       res.status(201).json(perm);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      console.error('Failed to persist sharing permission:', err);
+      res.status(500).json({ error: 'Failed to save sharing permission' });
     }
   });
 

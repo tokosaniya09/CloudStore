@@ -124,6 +124,10 @@ class DatabaseStore {
         this.fileVersions = Array.from(vMap.values());
       }
 
+      // 5a. Fetch resource permissions
+      const permissionsSnap = await getDocs(collection(firestoreDb, 'filePermissions'));
+      this.filePermissions = permissionsSnap.docs.map((d) => d.data() as FilePermission);
+
       // 6. Fetch Audit Logs
       const auditSnap = await getDocs(collection(firestoreDb, 'auditLogs'));
       if (!auditSnap.empty) {
@@ -181,6 +185,11 @@ class DatabaseStore {
     } catch (err) {
       console.error('Error saving user to Firestore:', err);
     }
+  }
+
+  public async saveFilePermission(permission: FilePermission): Promise<void> {
+    await setDoc(doc(firestoreDb, 'filePermissions', permission.id), permission);
+    this.filePermissions.push(permission);
   }
 
   public async provisionFirebaseUser(firebaseUser: UserRecord): Promise<{

@@ -6,17 +6,21 @@ export class SharingService {
   /**
    * Grant direct permission to User or Organization
    */
-  public grantPermission(
+  public async grantPermission(
     fileId: string | null,
     folderId: string | null,
     granteeType: GranteeType,
     granteeId: string,
     permissionLevel: PermissionLevel,
     grantedById: string
-  ): FilePermission {
-    if (!fileId && !folderId) {
-      throw new Error('Must specify either fileId or folderId for permission grant');
+  ): Promise<FilePermission> {
+    if (Boolean(fileId) === Boolean(folderId)) {
+      throw new Error('Specify exactly one of fileId or folderId');
     }
+    if (granteeType !== 'USER' && granteeType !== 'ORGANIZATION') throw new Error('Invalid granteeType');
+    if (permissionLevel !== 'VIEW' && permissionLevel !== 'EDIT' && permissionLevel !== 'OWNER') throw new Error('Invalid permissionLevel');
+    if (fileId && !db.files.has(fileId)) throw new Error('File not found');
+    if (folderId && !db.folders.has(folderId)) throw new Error('Folder not found');
 
     const permId = 'perm-' + Math.random().toString(36).substring(2, 9);
     const permission: FilePermission = {
@@ -30,7 +34,7 @@ export class SharingService {
       createdAt: new Date().toISOString(),
     };
 
-    db.filePermissions.push(permission);
+    await db.saveFilePermission(permission);
 
     let resourceName = 'Resource';
     if (fileId) {
