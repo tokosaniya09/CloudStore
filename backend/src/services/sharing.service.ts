@@ -40,7 +40,13 @@ export class SharingService {
         if (applies) applicable.push(permission);
       }
       if (applicable.some((permission) => permission.isRestriction === true)) effective = null;
-      else if (applicable.length) effective = applicable[applicable.length - 1].permissionLevel;
+      else if (applicable.length) {
+        const precedence: Record<PermissionLevel, number> = { VIEW: 1, EDIT: 2, OWNER: 3 };
+        effective = applicable.reduce((strongest, permission) =>
+          precedence[permission.permissionLevel] > precedence[strongest.permissionLevel]
+            ? permission
+            : strongest).permissionLevel;
+      }
     }
     return effective;
   }
