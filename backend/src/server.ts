@@ -31,6 +31,27 @@ async function startServer() {
     if (file && folder && file.organizationId !== folder.organizationId) return undefined;
     return file?.organizationId || folder?.organizationId;
   });
+  const validatePermissionGrantTarget: express.RequestHandler = (req, res, next) => {
+    const { fileId, folderId } = req.body ?? {};
+    const hasFileId = fileId !== undefined && fileId !== null;
+    const hasFolderId = folderId !== undefined && folderId !== null;
+
+    if (hasFileId === hasFolderId) {
+      return res.status(400).json({ error: 'Specify exactly one of fileId or folderId' });
+    }
+
+    const resourceId = hasFileId ? fileId : folderId;
+    if (typeof resourceId !== 'string' || resourceId.trim() === '') {
+      return res.status(400).json({ error: 'Resource ID must be a non-empty string' });
+    }
+
+    const resourceExists = hasFileId ? db.files.has(resourceId) : db.folders.has(resourceId);
+    if (!resourceExists) {
+      return res.status(404).json({ error: hasFileId ? 'File not found' : 'Folder not found' });
+    }
+
+    next();
+  };
   const uploadSessions = adminFirestore.collection('uploadSessions');
   const resolveUpload = async (req: Request, res: Response, states: string[]) => {
     const sessionId = String(req.body?.sessionId || req.query.sessionId || '');
@@ -524,7 +545,7 @@ async function startServer() {
   });
 
   // 5. Sharing Routes
-  app.post('/api/v1/sharing/grant', fileOrFolderAccess, async (req, res) => {
+  app.post('/api/v1/sharing/grant', validatePermissionGrantTarget, fileOrFolderAccess, async (req, res) => {
     try {
       const actorUserId = req.authenticatedUser!.uid;
       const { fileId, folderId, granteeType, granteeId, permissionLevel } = req.body;
