@@ -7,6 +7,15 @@ const db = {
   folders: new Map<string, Folder>(),
   filePermissions: [] as FilePermission[],
   organizationRootPermissions: [] as import('../types.js').OrganizationRootPermission[],
+  async getOrganizationRootPermissions(organizationId: string) {
+    return this.organizationRootPermissions.filter((permission) => permission.organizationId === organizationId);
+  },
+  async saveOrganizationRootPermission(permission: import('../types.js').OrganizationRootPermission) {
+    this.organizationRootPermissions.push(permission);
+  },
+  async deleteOrganizationRootPermission(permissionId: string) {
+    this.organizationRootPermissions = this.organizationRootPermissions.filter((permission) => permission.id !== permissionId);
+  },
 };
 const activeMembers = new Set<string>();
 
@@ -137,6 +146,14 @@ test('root writes require explicit USER or active ORGANIZATION root permission',
   activeMembers.add('org:alice');
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
   activeMembers.delete('org:alice');
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
+});
+
+test('organization owners can grant and revoke root permissions through the service', async () => {
+  const permission = await sharing.grantOrganizationRootPermission('org', 'USER', 'alice', 'EDIT', 'owner');
+  assert.equal(permission.id, 'org_USER_alice');
+  assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
+  await sharing.revokeOrganizationRootPermission('org', permission.id);
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
 });
 

@@ -209,37 +209,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         }
         const initData = await initRes.json();
         const key = initData.s3Key || initData.key;
-        const uploadUrl = initData.presignedPutUrl || `/api/v1/files/upload-binary?key=${encodeURIComponent(key)}`;
-
-        // 2. Upload binary directly to S3 Presigned URL or local endpoint
-        const isS3Direct = uploadUrl.startsWith('http://') || uploadUrl.startsWith('https://');
-        try {
-          const uploadRes = await fetch(uploadUrl, {
-            method: isS3Direct ? 'PUT' : 'POST',
-            headers: {
-              'Content-Type': fileToUpload.type || 'application/octet-stream',
-            },
-            body: arrayBuffer,
-          });
-
-          if (!uploadRes.ok) {
-            const errText = await uploadRes.text().catch(() => '');
-            throw new Error(
-              `S3 Upload failed with status ${uploadRes.status}. ${
-                uploadRes.status === 403
-                  ? 'Check IAM S3 permissions (s3:PutObject).'
-                  : errText.slice(0, 100)
-              }`
-            );
-          }
-        } catch (fetchErr: any) {
-          if (isS3Direct && (fetchErr.name === 'TypeError' || fetchErr.message?.includes('Failed to fetch'))) {
-            throw new Error(
-              'Failed to connect to S3. This is usually caused by missing S3 CORS settings. Please enable CORS on your S3 bucket.'
-            );
-          }
-          throw fetchErr;
-        }
+        const presignRes = await fetch('/api/v1/files/upload-presign-part', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: initData.sessionId, uploadId: initData.uploadId, key, partNumber: 1 }),
+        });
+        if (!presignRes.ok) throw new Error(`Upload authorization failed (${presignRes.status})`);
+        const { url: presignedUrl } = await presignRes.json();
+        const url = presignedUrl.startsWith('http://') || presignedUrl.startsWith('https://')
+          ? presignedUrl
+          : `${presignedUrl}&sessionId=${encodeURIComponent(initData.sessionId)}`;
+        const isS3Direct = url.startsWith('http://') || url.startsWith('https://');
+        const uploadRes = await fetch(url, {
+          method: isS3Direct ? 'PUT' : 'POST',
+          body: arrayBuffer,
+        });
+        if (!uploadRes.ok) throw new Error(`Upload failed (${uploadRes.status})`);
+        const etag = uploadRes.headers.get('ETag') || `local-part-${Date.now()}`;
 
         // 3. Complete
         const completeRes = await fetch('/api/v1/files/upload-complete', {
@@ -247,6 +233,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             uploadId: initData.uploadId,
+            sessionId: initData.sessionId,
             key,
             fileName: fileToUpload.name,
             size: fileToUpload.size,
@@ -254,6 +241,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
             extension: fileToUpload.name.split('.').pop() || 'dat',
             folderId: activeFolderId,
             orgId: activeOrgId,
+            parts: [{ PartNumber: 1, ETag: etag.replace(/"/g, '') }],
           }),
         });
 

@@ -10,6 +10,13 @@ export class GrantPermissionError extends Error {
   }
 }
 
+export class RootPermissionError extends Error {
+  constructor(public readonly code: 'INVALID_INPUT' | 'NOT_FOUND' | 'DUPLICATE', message: string) {
+    super(message);
+    this.name = 'RootPermissionError';
+  }
+}
+
 export class SharingService {
   /** Resolve the strongest applicable grant at the target's nearest scope. */
   public async getEffectivePermission(userId: string, fileId?: string, folderId?: string): Promise<PermissionLevel | null> {
@@ -64,7 +71,7 @@ export class SharingService {
 
   public async hasOrganizationRootPermission(userId: string, organizationId: string, minimum: PermissionLevel): Promise<boolean> {
     const precedence: Record<PermissionLevel, number> = { VIEW: 1, EDIT: 2, OWNER: 3 };
-    const relevant = db.organizationRootPermissions.filter((permission) => permission.organizationId === organizationId
+    const relevant = (await db.getOrganizationRootPermissions(organizationId)).filter((permission) => permission.organizationId === organizationId
       && permission.permissionLevel && (permission.granteeType === 'USER'
         ? permission.granteeId === userId
         : permission.granteeType === 'ORGANIZATION' && permission.granteeId === organizationId));
@@ -73,6 +80,40 @@ export class SharingService {
       if (precedence[permission.permissionLevel] >= precedence[minimum]) return true;
     }
     return false;
+  }
+
+  public async grantOrganizationRootPermission(
+    organizationId: string, granteeType: GranteeType, granteeId: string,
+    permissionLevel: PermissionLevel, grantedById: string,
+  ): Promise<OrganizationRootPermission> {
+    if (!organizationId || typeof granteeId !== 'string' || !granteeId.trim()
+      || !['USER', 'ORGANIZATION'].includes(granteeType)
+      || !['VIEW', 'EDIT', 'OWNER'].includes(permissionLevel)
+      || (granteeType === 'ORGANIZATION' && granteeId !== organizationId)) {
+      throw new RootPermissionError('INVALID_INPUT', 'Invalid root permission input');
+    }
+    const permissions = await db.getOrganizationRootPermissions(organizationId);
+    const existing = permissions.find((permission) => permission.granteeType === granteeType && permission.granteeId === granteeId);
+    if (existing) {
+      const updated = { ...existing, permissionLevel, grantedById };
+      await db.saveOrganizationRootPermission(updated);
+      return updated;
+    }
+    const permission: OrganizationRootPermission = {
+      id: `${organizationId}_${granteeType}_${granteeId}`,
+      organizationId, granteeType, granteeId, permissionLevel, grantedById,
+      createdAt: new Date().toISOString(),
+    };
+    await db.saveOrganizationRootPermission(permission);
+    return permission;
+  }
+
+  public async revokeOrganizationRootPermission(organizationId: string, permissionId: string): Promise<void> {
+    const permissions = await db.getOrganizationRootPermissions(organizationId);
+    if (!permissions.some((permission) => permission.id === permissionId)) {
+      throw new RootPermissionError('NOT_FOUND', 'Root permission not found');
+    }
+    await db.deleteOrganizationRootPermission(permissionId);
   }
 
   /**

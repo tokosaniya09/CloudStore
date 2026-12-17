@@ -6,7 +6,7 @@ import { authService } from './services/auth.service.ts';
 import { fileService } from './services/file.service.ts';
 import { folderService } from './services/folder.service.ts';
 import { orgService } from './services/org.service.ts';
-import { GrantPermissionError, sharingService } from './services/sharing.service.ts';
+import { GrantPermissionError, RootPermissionError, sharingService } from './services/sharing.service.ts';
 import { s3StorageService, localStorageManager } from './services/s3.service.ts';
 import { auditService } from './services/audit.service.ts';
 import { redisCache } from './services/redis.service.ts';
@@ -199,6 +199,42 @@ async function startServer() {
     }
   });
 
+  const requireOrganizationOwner: express.RequestHandler = (req, res, next) => {
+    const organization = db.organizations.get(req.params.id);
+    if (!organization) return res.status(404).json({ error: 'Organization not found.' });
+    if (organization.ownerId !== req.authenticatedUser?.uid) {
+      return res.status(403).json({ error: 'Only the organization owner can manage root permissions.' });
+    }
+    next();
+  };
+
+  app.post('/api/v1/orgs/:id/root-permissions', requireOrganizationOwner, async (req, res) => {
+    try {
+      const { granteeType, granteeId, permissionLevel } = req.body ?? {};
+      const permission = await sharingService.grantOrganizationRootPermission(
+        req.params.id, granteeType, granteeId, permissionLevel, req.authenticatedUser!.uid);
+      res.status(201).json(permission);
+    } catch (error) {
+      if (error instanceof RootPermissionError) {
+        const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'DUPLICATE' ? 409 : 404;
+        return res.status(status).json({ error: error.message });
+      }
+      console.error('Root permission grant failed:', error);
+      return res.status(500).json({ error: 'Could not grant root permission.' });
+    }
+  });
+
+  app.delete('/api/v1/orgs/:id/root-permissions/:permissionId', requireOrganizationOwner, async (req, res) => {
+    try {
+      await sharingService.revokeOrganizationRootPermission(req.params.id, req.params.permissionId);
+      res.status(204).end();
+    } catch (error) {
+      if (error instanceof RootPermissionError) return res.status(404).json({ error: error.message });
+      console.error('Root permission revocation failed:', error);
+      return res.status(500).json({ error: 'Could not revoke root permission.' });
+    }
+  });
+
   // 3. Folder Routes (Materialized Path Pattern)
   app.get('/api/v1/folders', async (req, res) => {
     const orgId = (req.query.orgId as string) || 'org-101';
@@ -271,13 +307,10 @@ async function startServer() {
       const initData = await s3StorageService.initiateMultipartUpload(s3Key, contentType || 'application/octet-stream');
       const sessionId = randomUUID();
       await uploadSessions.doc(sessionId).create({ sessionId, ownerUid: req.authenticatedUser!.uid, organizationId: actualOrgId, folderId: folderId || null, s3UploadId: initData.uploadId, storageKey: s3Key, status: 'active', createdAt: new Date().toISOString() });
-      const presignedPutUrl = await s3StorageService.generatePreSignedUploadUrl(s3Key, contentType || 'application/octet-stream', 15);
-      
       res.json({
         sessionId,
         uploadId: initData.uploadId,
         key: initData.key,
-        presignedPutUrl: s3StorageService.isUsingAwsS3() ? presignedPutUrl : `/api/v1/files/upload-binary?sessionId=${sessionId}`,
         s3Key,
       });
     } catch (err: any) {

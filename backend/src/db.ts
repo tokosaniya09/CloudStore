@@ -199,7 +199,18 @@ class DatabaseStore {
 
   public async saveOrganizationRootPermission(permission: OrganizationRootPermission): Promise<void> {
     await setDoc(doc(firestoreDb, 'organizationRootPermissions', permission.id), permission);
+    this.organizationRootPermissions = this.organizationRootPermissions.filter((current) => current.id !== permission.id);
     this.organizationRootPermissions.push(permission);
+  }
+
+  public async getOrganizationRootPermissions(organizationId: string): Promise<OrganizationRootPermission[]> {
+    const snapshot = await adminFirestore.collection('organizationRootPermissions').where('organizationId', '==', organizationId).get();
+    return snapshot.docs.map((d) => d.data() as OrganizationRootPermission);
+  }
+
+  public async deleteOrganizationRootPermission(permissionId: string): Promise<void> {
+    await deleteDoc(doc(firestoreDb, 'organizationRootPermissions', permissionId));
+    this.organizationRootPermissions = this.organizationRootPermissions.filter((permission) => permission.id !== permissionId);
   }
 
   public async provisionFirebaseUser(firebaseUser: UserRecord): Promise<{
