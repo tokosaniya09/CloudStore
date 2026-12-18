@@ -7,6 +7,9 @@ import { randomUUID } from 'node:crypto';
 
 const MAX_CLEANUP_ATTEMPTS = 8;
 const MAX_RETRY_MS = 24 * 60 * 60 * 1000;
+const CLEANUP_LEASE_MS = 15 * 60 * 1000;
+const CLEANUP_HEARTBEAT_MS = 5 * 60 * 1000;
+const CLEANUP_ELIGIBLE = new Set(['active', 'failed', 'aborting', 'recovery_required', 'completing']);
 const retryAt = (now: Date, attempt: number): string => {
   const base = Math.min(MAX_RETRY_MS, 60_000 * (2 ** Math.max(0, attempt - 1)));
   const jittered = Math.round(base * (0.8 + Math.random() * 0.4));
@@ -14,12 +17,13 @@ const retryAt = (now: Date, attempt: number): string => {
 };
 
 export interface UploadCleanupDependencies {
-  firestore: { runTransaction: (callback: (transaction: any) => Promise<any>) => Promise<any> };
+  firestore: { runTransaction: (callback: (transaction: any) => Promise<any>) => Promise<any>; collection: (name: string) => any };
   uploadSessions: any;
-  db: Pick<DatabaseStore, 'releaseUploadQuota'>;
+  db: Pick<DatabaseStore, 'finishUploadCleanup'>;
   s3: Pick<S3StorageService, 'getObjectMetadata' | 'abortMultipartUpload' | 'deleteObject'>;
   fileService: Pick<FileService, 'completeFileUpload'>;
   authorizeTarget: (userId: string, organizationId: string, folderId: string | null, targetFileId?: string | null) => Promise<boolean>;
+  clock?: () => Date;
 }
 
 /**
@@ -29,9 +33,11 @@ export interface UploadCleanupDependencies {
  */
 export async function cleanupExpiredUploads(
   dependencies: UploadCleanupDependencies,
-  now = new Date(),
+  suppliedNow?: Date,
 ): Promise<{ expired: number; skipped: number; failed: number }> {
   const { firestore, uploadSessions, db, s3, fileService, authorizeTarget } = dependencies;
+  const now = suppliedNow ?? new Date();
+  const currentTime = () => dependencies.clock?.() ?? (suppliedNow ? suppliedNow : new Date());
   const snapshot = await uploadSessions.get();
   let expired = 0;
   let skipped = 0;
@@ -44,14 +50,16 @@ export async function cleanupExpiredUploads(
         && now.getTime() - Date.parse(session.completionStartedAt) >= 60 * 60 * 1000);
     const staleCompletion = session.status === 'completing' && completionLeaseExpired;
     const abandonedCleanup = Boolean(session.cleanupLeaseId && session.cleanupLeaseExpiresAt
-      && Date.parse(session.cleanupLeaseExpiresAt) <= now.getTime());
+      && Date.parse(session.cleanupLeaseExpiresAt) <= now.getTime() && CLEANUP_ELIGIBLE.has(session.status)
+      && session.cleanupOutcome !== 'permanent_failure' && (session.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS);
     const expiredSession = Boolean(session.expiresAt && Date.parse(session.expiresAt) <= now.getTime());
     const retryDue = ['failed', 'recovery_required'].includes(session.status)
       && session.cleanupOutcome !== 'permanent_failure'
       && (session.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS
       && (!session.nextRetryAt || Date.parse(session.nextRetryAt) <= now.getTime());
-    if (!(retryDue || (['active', 'aborting'].includes(session.status) && expiredSession)
-      || (staleCompletion && expiredSession) || abandonedCleanup)) continue;
+    const attemptsRemain = (session.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS && session.cleanupOutcome !== 'permanent_failure';
+    if (!(retryDue || (attemptsRemain && ['active', 'aborting'].includes(session.status) && expiredSession)
+      || (attemptsRemain && staleCompletion && expiredSession) || abandonedCleanup)) continue;
     const leaseId = randomUUID();
     let claimedSession = await firestore.runTransaction(async (transaction) => {
       const current = await transaction.get(document.ref);
@@ -62,31 +70,66 @@ export async function cleanupExpiredUploads(
           && now.getTime() - Date.parse(currentSession.completionStartedAt) >= 60 * 60 * 1000);
       const currentCompletionStale = currentSession?.status === 'completing' && currentLeaseExpired;
       const currentCleanupAbandoned = Boolean(currentSession?.cleanupLeaseId && currentSession.cleanupLeaseExpiresAt
-        && Date.parse(currentSession.cleanupLeaseExpiresAt) <= now.getTime());
+        && Date.parse(currentSession.cleanupLeaseExpiresAt) <= now.getTime() && CLEANUP_ELIGIBLE.has(currentSession.status)
+        && currentSession.cleanupOutcome !== 'permanent_failure' && (currentSession.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS);
       const currentExpired = Boolean(currentSession?.expiresAt && Date.parse(currentSession.expiresAt) <= now.getTime());
       const currentRetryDue = ['failed', 'recovery_required'].includes(currentSession?.status || '')
         && currentSession?.cleanupOutcome !== 'permanent_failure'
         && (currentSession?.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS
         && (!currentSession?.nextRetryAt || Date.parse(currentSession.nextRetryAt) <= now.getTime());
-      if (!current.exists || !(currentRetryDue || (['active', 'aborting'].includes(currentSession?.status || '') && currentExpired)
-        || (currentCompletionStale && currentExpired) || currentCleanupAbandoned)) return false;
+      const currentAttemptsRemain = (currentSession?.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS
+        && currentSession?.cleanupOutcome !== 'permanent_failure';
+      if (!current.exists || !(currentRetryDue || (currentAttemptsRemain && ['active', 'aborting'].includes(currentSession?.status || '') && currentExpired)
+        || (currentAttemptsRemain && currentCompletionStale && currentExpired) || currentCleanupAbandoned)) return false;
       if (currentSession?.cleanupLeaseExpiresAt && Date.parse(currentSession.cleanupLeaseExpiresAt) > now.getTime()) return false;
       if (currentSession?.status === 'aborting' && currentSession.abortStartedAt
         && now.getTime() - Date.parse(currentSession.abortStartedAt) < 15 * 60 * 1000) return false;
       const nextStatus = currentSession?.objectCompleted ? 'completing' : 'aborting';
       const attempt = (currentSession?.cleanupAttemptCount || 0) + 1;
-      transaction.update(document.ref, { status: nextStatus, completionClaimId: `cleanup-${currentSession!.sessionId}`,
-        cleanupLeaseId: leaseId, cleanupLeaseExpiresAt: new Date(now.getTime() + 15 * 60 * 1000).toISOString(),
+      const claimId = randomUUID();
+      transaction.update(document.ref, { status: nextStatus, completionClaimId: claimId, cleanupClaimId: claimId,
+        cleanupLeaseId: leaseId, cleanupLeaseExpiresAt: new Date(now.getTime() + CLEANUP_LEASE_MS).toISOString(),
         cleanupAttemptCount: attempt, cleanupLastAttemptAt: now.toISOString(), updatedAt: now.toISOString(), cleanupStartedAt: now.toISOString() });
-      return { ...currentSession!, status: nextStatus, cleanupLeaseId: leaseId, cleanupAttemptCount: attempt } as UploadSession;
+      return { ...currentSession!, status: nextStatus, cleanupClaimId: claimId, completionClaimId: claimId,
+        cleanupLeaseId: leaseId, cleanupAttemptCount: attempt } as UploadSession;
     });
     if (!claimedSession) { skipped++; continue; }
     const persist = async (patch: Record<string, unknown>, releaseLease = true) => firestore.runTransaction(async (transaction) => {
       const current = await transaction.get(document.ref);
-      if (!current.exists || current.data()?.cleanupLeaseId !== leaseId) return false;
-      transaction.update(document.ref, { ...patch, ...(releaseLease ? { cleanupLeaseId: null, cleanupLeaseExpiresAt: null } : {}), updatedAt: new Date().toISOString() });
+      if (!current.exists || current.data()?.cleanupLeaseId !== leaseId || current.data()?.cleanupClaimId !== claimedSession!.cleanupClaimId
+        || Date.parse(current.data()?.cleanupLeaseExpiresAt || '') <= currentTime().getTime()
+        || (current.data()?.status === 'completed' && patch.status !== 'completed')) return false;
+      transaction.update(document.ref, { ...patch, ...(releaseLease ? { cleanupLeaseId: null, cleanupLeaseExpiresAt: null, cleanupClaimId: null } : {}), updatedAt: new Date().toISOString() });
       return true;
     });
+    let leaseLost = false;
+    const heartbeat = setInterval(() => {
+      void firestore.runTransaction(async (transaction) => {
+        const current = await transaction.get(document.ref);
+        const currentSession = current.data() as UploadSession | undefined;
+        const wallClock = currentTime().getTime();
+        if (!current.exists || currentSession?.cleanupLeaseId !== leaseId
+          || currentSession.cleanupClaimId !== claimedSession!.cleanupClaimId
+          || !currentSession.cleanupLeaseExpiresAt || Date.parse(currentSession.cleanupLeaseExpiresAt) <= wallClock) {
+          leaseLost = true;
+          return;
+        }
+        transaction.update(document.ref, { cleanupLeaseExpiresAt: new Date(wallClock + CLEANUP_LEASE_MS).toISOString(), updatedAt: new Date(wallClock).toISOString() });
+      }).catch((error) => { leaseLost = true; console.error(`Cleanup lease renewal failed for ${claimedSession!.sessionId}:`, error); });
+    }, CLEANUP_HEARTBEAT_MS);
+    heartbeat.unref();
+    const leaseIsCurrentAndUncommitted = async (): Promise<boolean> => {
+      if (leaseLost) return false;
+      return firestore.runTransaction(async (transaction) => {
+        const current = await transaction.get(document.ref);
+        const currentSession = current.data() as UploadSession | undefined;
+        if (!current.exists || currentSession?.status === 'completed' || currentSession?.cleanupLeaseId !== leaseId
+          || currentSession?.cleanupClaimId !== claimedSession!.cleanupClaimId
+          || !currentSession.cleanupLeaseExpiresAt || Date.parse(currentSession.cleanupLeaseExpiresAt) <= currentTime().getTime()) return false;
+        const files = await transaction.get(firestore.collection('files').where('s3StorageKey', '==', claimedSession!.storageKey));
+        return files.empty && !currentSession.resultFileId && !currentSession.resultVersionId;
+      });
+    };
     try {
       if (!claimedSession.objectCompleted) {
         try {
@@ -96,9 +139,12 @@ export async function cleanupExpiredUploads(
           if (!recorded) { skipped++; continue; }
         } catch (objectError) {
           if (!(objectError instanceof UploadError && objectError.code === 'CONFLICT')) throw objectError;
+          if (!await leaseIsCurrentAndUncommitted()) { skipped++; continue; }
           await s3.abortMultipartUpload(claimedSession.storageKey, claimedSession.s3UploadId);
-          await db.releaseUploadQuota(claimedSession.organizationId, claimedSession.sessionId);
-          await persist({ status: 'expired', expiredAt: new Date().toISOString(), cleanupOutcome: 'multipart_aborted', nextRetryAt: null });
+          if (leaseLost) { skipped++; continue; }
+          const finalized = await db.finishUploadCleanup(claimedSession.organizationId, claimedSession.sessionId, leaseId,
+            claimedSession.cleanupClaimId!, 'expired', { expiredAt: new Date().toISOString(), cleanupOutcome: 'multipart_aborted' });
+          if (!finalized) { skipped++; continue; }
           expired++;
           continue;
         }
@@ -108,9 +154,10 @@ export async function cleanupExpiredUploads(
         const stillAuthorized = await authorizeTarget(claimedSession.ownerUid, claimedSession.organizationId,
           claimedSession.folderId || null, claimedSession.targetFileId);
         if (metadata && stillAuthorized) {
+          if (!await leaseIsCurrentAndUncommitted()) { skipped++; continue; }
           await fileService.completeFileUpload(claimedSession.ownerUid, {
             reservationId: claimedSession.sessionId, uploadId: claimedSession.s3UploadId,
-            completionClaimId: `cleanup-${claimedSession.sessionId}`,
+            completionClaimId: claimedSession.cleanupClaimId,
             s3Key: claimedSession.storageKey, fileName: metadata.fileName, extension: metadata.extension,
             mimeType: metadata.mimeType, sizeBytes: metadata.expectedSize, folderId: claimedSession.folderId,
             orgId: claimedSession.organizationId, parts: [], objectAlreadyCompleted: true,
@@ -121,10 +168,13 @@ export async function cleanupExpiredUploads(
           continue;
         }
         // Permission was revoked or metadata is incomplete: compensate the known object.
+        if (!await leaseIsCurrentAndUncommitted()) { skipped++; continue; }
         await s3.deleteObject(claimedSession.storageKey);
+        if (leaseLost) { skipped++; continue; }
       }
-      await db.releaseUploadQuota(claimedSession.organizationId, claimedSession.sessionId);
-      await persist({ status: 'expired', objectCompleted: false, expiredAt: new Date().toISOString(), cleanupOutcome: 'aborted_or_compensated', nextRetryAt: null });
+      const finalized = await db.finishUploadCleanup(claimedSession.organizationId, claimedSession.sessionId, leaseId,
+        claimedSession.cleanupClaimId!, 'expired', { objectCompleted: false, expiredAt: new Date().toISOString(), cleanupOutcome: 'aborted_or_compensated' });
+      if (!finalized) { skipped++; continue; }
       expired++;
     } catch (error) {
       failed++;
@@ -132,14 +182,17 @@ export async function cleanupExpiredUploads(
       try {
         const transient = !(error instanceof UploadError && ['INVALID', 'FORBIDDEN', 'NOT_FOUND'].includes(error.code));
         const nextAttempt = claimedSession.cleanupAttemptCount || 1;
+        const retryScheduled = transient && nextAttempt < MAX_CLEANUP_ATTEMPTS;
         await persist({ status: claimedSession.objectCompleted ? 'recovery_required' : 'failed',
           failureMessage: 'Expired upload cleanup failed.', cleanupFailureAt: new Date().toISOString(),
           cleanupFailureReason: error instanceof Error ? error.message : 'Unknown cleanup failure.',
-          nextRetryAt: transient && nextAttempt < MAX_CLEANUP_ATTEMPTS ? retryAt(now, nextAttempt) : null,
-          cleanupOutcome: transient ? 'retry_scheduled' : 'permanent_failure' });
+          nextRetryAt: retryScheduled ? retryAt(now, nextAttempt) : null,
+          cleanupOutcome: retryScheduled ? 'retry_scheduled' : transient ? 'retry_exhausted' : 'permanent_failure' });
       } catch (stateError) {
         console.error(`Could not record cleanup failure for ${claimedSession.sessionId}:`, stateError);
       }
+    } finally {
+      clearInterval(heartbeat);
     }
   }
   return { expired, skipped, failed };

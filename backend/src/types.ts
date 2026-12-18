@@ -136,6 +136,7 @@ export interface UploadSession {
   cleanupFailureReason?: string;
   cleanupLeaseId?: string;
   cleanupLeaseExpiresAt?: string;
+  cleanupClaimId?: string;
   resultFileId?: string;
   resultVersionId?: string;
 }

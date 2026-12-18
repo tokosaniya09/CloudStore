@@ -17,9 +17,9 @@ export class FileService {
     let objectCompleted = req.objectAlreadyCompleted === true;
     let leaseHeartbeat: NodeJS.Timeout | undefined;
     try {
-      await db.renewUploadCompletionLease(req.reservationId);
+      await db.renewUploadCompletionLease(req.reservationId, req.completionClaimId);
       leaseHeartbeat = setInterval(() => {
-        db.renewUploadCompletionLease(req.reservationId).catch((error) =>
+        db.renewUploadCompletionLease(req.reservationId, req.completionClaimId).catch((error) =>
           console.error(`Could not renew completion lease for ${req.reservationId}:`, error));
       }, 5 * 60 * 1000);
       leaseHeartbeat.unref();
@@ -51,11 +51,11 @@ export class FileService {
       const metadata = await s3StorageService.getObjectMetadata(req.s3Key);
       const actualSize = metadata.contentLength;
       if (!Number.isSafeInteger(actualSize) || actualSize < 0) throw new UploadError('UNAVAILABLE', 'Completed object size could not be verified.');
-      await db.markUploadObjectCompleted(req.reservationId, actualSize);
+      await db.markUploadObjectCompleted(req.reservationId, actualSize, req.completionClaimId);
       if (actualSize !== req.sizeBytes) throw new UploadError('INVALID', 'Uploaded object size does not match the declared size.');
-      await db.renewUploadCompletionLease(req.reservationId);
+      await db.renewUploadCompletionLease(req.reservationId, req.completionClaimId);
       const reservationBytes = Math.max(0, actualSize - (req.baseFileSize || 0));
-      await db.reserveUploadQuota(req.orgId, req.reservationId, reservationBytes);
+      await db.reserveUploadQuota(req.orgId, req.reservationId, reservationBytes, req.completionClaimId);
       const finalized = await db.commitUploadedFile(req.orgId, req.reservationId, {
         ownerId: userId, fileName: req.fileName, extension: req.extension,
         mimeType: req.mimeType, actualSize, s3Key: req.s3Key, completionClaimId: req.completionClaimId,
@@ -68,12 +68,15 @@ export class FileService {
       });
       return finalized.file;
     } catch (error) {
+      if (req.completionClaimId && !await db.ownsUploadCompletionClaim(req.reservationId, req.completionClaimId)) {
+        throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
+      }
       const permanent = error instanceof UploadError && ['INVALID', 'NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'QUOTA'].includes(error.code);
       if (objectCompleted && permanent) {
         try {
           await s3StorageService.deleteObject(req.s3Key);
           await db.failUploadAndReleaseQuota(req.orgId, req.reservationId,
-            error instanceof Error ? error.message : 'Upload finalization failed.');
+            error instanceof Error ? error.message : 'Upload finalization failed.', req.completionClaimId);
         } catch (cleanupError) {
           console.error(`Upload compensation failed for session ${req.reservationId}:`, cleanupError);
           throw new UploadError('UNAVAILABLE', 'Upload finalization requires recovery.');
@@ -84,7 +87,7 @@ export class FileService {
         try {
           await db.setUploadSessionState(req.reservationId, 'recovery_required', {
             objectCompleted: true, failureMessage: 'Metadata finalization requires retry.',
-          });
+          }, req.completionClaimId);
         } catch (stateError) {
           console.error(`Could not persist upload recovery state for ${req.reservationId}:`, stateError);
         }

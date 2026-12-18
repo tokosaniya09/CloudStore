@@ -14,6 +14,7 @@ let objectPresent = false;
 let beforeTransaction: (() => void) | undefined;
 let authorizedTarget: (string | null | undefined)[] = [];
 let targetAuthorization = true;
+let onAuthorize: (() => void) | undefined;
 
 const makeSession = (sessionId: string, overrides: Partial<UploadSession> = {}) => ({
   sessionId, ownerUid: 'owner', organizationId: 'org', folderId: null,
@@ -32,12 +33,14 @@ const dependencies = () => {
     },
   };
   const firestore = {
+    collection(name: string) { return { where: (_field: string, _op: string, _value: unknown) => ({ collection: name, filters: true }) }; },
     async runTransaction(callback: (transaction: any) => Promise<any>) {
       beforeTransaction?.();
       beforeTransaction = undefined;
       const writes: Array<{ ref: any; patch: Record<string, unknown> }> = [];
       const transaction = {
         async get(ref: { id: string }) {
+          if ('filters' in ref) return { empty: true, docs: [] };
           const data = sessions.get(ref.id);
           return { exists: Boolean(data), data: () => data };
         },
@@ -51,7 +54,13 @@ const dependencies = () => {
   return {
     firestore,
     uploadSessions,
-    db: { async releaseUploadQuota() { releaseCalls++; } },
+    db: { async finishUploadCleanup(_org: string, sessionId: string, leaseId: string, claimId: string, status: string, details: Record<string, unknown>) {
+      const session = sessions.get(sessionId);
+      if (!session || session.cleanupLeaseId !== leaseId || session.cleanupClaimId !== claimId || session.status === 'completed') return false;
+      Object.assign(session, details, { status, cleanupLeaseId: null, cleanupLeaseExpiresAt: null, cleanupClaimId: null });
+      releaseCalls++;
+      return true;
+    } },
     s3: {
       async getObjectMetadata() {
         if (!objectPresent) throw new UploadError('CONFLICT', 'object missing');
@@ -71,7 +80,7 @@ const dependencies = () => {
       },
     },
     authorizeTarget: async (_userId: string, _org: string, _folder: string | null, targetFileId?: string | null) => {
-      authorizedTarget.push(targetFileId); return targetAuthorization;
+      authorizedTarget.push(targetFileId); onAuthorize?.(); onAuthorize = undefined; return targetAuthorization;
     },
   } as never;
 };
@@ -80,6 +89,7 @@ beforeEach(() => {
   sessions.clear(); abortCalls = 0; releaseCalls = 0; deleteCalls = 0; finalizeCalls = 0;
   abortFailureCount = 0; objectPresent = false; beforeTransaction = undefined;
   authorizedTarget = []; targetAuthorization = true;
+  onAuthorize = undefined;
 });
 test('expired active sessions abort and release quota once; repeated cleanup is idempotent', async () => {
   sessions.set('active', makeSession('active'));
@@ -173,6 +183,46 @@ test('recovery rechecks file and destination authorization and compensates revok
   assert.equal(finalizeCalls, 0);
   assert.equal(deleteCalls, 1);
   assert.equal(releaseCalls, 1);
+});
+
+test('completed sessions with expired cleanup leases are never reclaimed or deleted', async () => {
+  sessions.set('committed', makeSession('committed', {
+    status: 'completed', objectCompleted: true, resultFileId: 'file-committed', resultVersionId: 'version-committed',
+    cleanupLeaseId: 'old-lease', cleanupClaimId: 'old-claim', cleanupLeaseExpiresAt: '2025-12-31T00:00:00.000Z',
+  }));
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 0, failed: 0 });
+  assert.equal(deleteCalls, 0);
+  assert.equal(abortCalls, 0);
+  assert.equal(releaseCalls, 0);
+  assert.equal(sessions.get('committed')?.status, 'completed');
+});
+
+test('a worker that loses its lease cannot delete the object or release quota', async () => {
+  objectPresent = true;
+  targetAuthorization = false;
+  sessions.set('fenced', makeSession('fenced', {
+    status: 'recovery_required', objectCompleted: true, actualObjectSize: 12,
+    completionMetadata: { fileName: 'x.txt', extension: 'txt', mimeType: 'text/plain', expectedSize: 12 },
+  }));
+  onAuthorize = () => Object.assign(sessions.get('fenced')!, { cleanupLeaseId: 'worker-b', cleanupClaimId: 'claim-b' });
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 1, failed: 0 });
+  assert.equal(deleteCalls, 0);
+  assert.equal(releaseCalls, 0);
+  assert.equal(sessions.get('fenced')?.cleanupClaimId, 'claim-b');
+});
+
+test('exhausted attempts are not reclaimed through an abandoned lease', async () => {
+  sessions.set('exhausted', makeSession('exhausted', {
+    status: 'failed', cleanupAttemptCount: 8, cleanupOutcome: 'retry_exhausted',
+    cleanupLeaseId: 'old-worker', cleanupClaimId: 'old-claim', cleanupLeaseExpiresAt: '2025-12-31T00:00:00.000Z',
+  }));
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 0, failed: 0 });
+  assert.equal(abortCalls, 0);
+  assert.equal(releaseCalls, 0);
+  assert.equal(sessions.get('exhausted')?.cleanupLeaseId, 'old-worker');
 });
 
 test('missing completed objects abort idempotently; already-aborted S3 sessions still expire', async () => {

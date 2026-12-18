@@ -8,14 +8,30 @@ const pathFor = (collectionName: string, id: string) => `${collectionName}/${id}
 
 const collection = (name: string): any => {
   const query = (filters: Array<[string, unknown]>): any => ({ collection: name, filters,
-    where: (field: string, _op: string, value: unknown) => query([...filters, [field, value]]) });
+    where: (field: string, _op: string, value: unknown) => query([...filters, [field, value]]),
+    async get() {
+      const docs = Array.from(documents.entries()).filter(([key, data]) => key.startsWith(`${name}/`)
+        && filters.every(([field, value]) => data[field] === value))
+        .map(([key, data]) => ({ id: key.slice(name.length + 1), ref: { path: key }, data: () => data }));
+      return { docs, empty: docs.length === 0 };
+    },
+  });
   return {
     doc: (id: string) => ({ collection: name, id, path: pathFor(name, id) }),
     where: (field: string, _op: string, value: unknown) => query([[field, value]]),
+    async get() {
+      const docs = Array.from(documents.entries()).filter(([key]) => key.startsWith(`${name}/`))
+        .map(([key, data]) => ({ id: key.slice(name.length + 1), ref: { path: key }, data: () => data }));
+      return { docs, empty: docs.length === 0 };
+    },
   };
 };
 const adminFirestore = {
   collection,
+  batch() {
+    const deletes: string[] = [];
+    return { delete(ref: { path: string }) { deletes.push(ref.path); }, async commit() { deletes.forEach((key) => documents.delete(key)); } };
+  },
   async runTransaction<T>(callback: (transaction: any) => Promise<T>): Promise<T> {
     const previous = transactionTail;
     let unlock!: () => void;
@@ -70,7 +86,8 @@ const organization = (overrides: Record<string, unknown> = {}) => ({
   uploadReservedBytes: 0, createdAt: '', updatedAt: '', ...overrides,
 });
 const session = (sessionId: string, overrides: Record<string, unknown> = {}) => ({
-  sessionId, ownerUid: 'owner', organizationId: 'org', folderId: null, s3UploadId: `s3-${sessionId}`,
+  sessionId, ownerUid: 'owner', organizationId: 'org', folderId: null, s3UploadId: `s3-${sessionId}`, completionClaimId: sessionId,
+  completionLeaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   storageKey: `key-${sessionId}`, status: 'completing', objectCompleted: true,
   actualObjectSize: 50, targetFileId: 'file-1', baseVersionNumber: 1, baseFileSize: 40,
   createdAt: '', expectedSize: 50,
@@ -155,7 +172,7 @@ test('concurrent updates to one file create one version and reject the stale upl
     seed(`uploadSessions/${id}`, session(id));
   }
   const write = (id: string) => db.commitUploadedFile('org', id, {
-    ownerId: 'owner', fileName: 'doc.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 50, s3Key: `key-${id}`,
+    ownerId: 'owner', fileName: 'doc.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 50, s3Key: `key-${id}`, completionClaimId: id,
   });
   const outcomes = await Promise.allSettled([write('upload-a'), write('upload-b')]);
   assert.equal(outcomes.filter((result) => result.status === 'fulfilled').length, 1, outcomes.map((result) => result.status === 'rejected' ? `${result.reason.name}:${result.reason.message}` : 'ok').join('|'));
@@ -170,7 +187,7 @@ test('concurrent updates to one file create one version and reject the stale upl
   await db.releaseUploadQuota('org', successfulId === 'upload-a' ? 'upload-b' : 'upload-a');
   assert.equal(documents.get('organizations/org')?.uploadReservedBytes, 0);
   const idempotent = await db.commitUploadedFile('org', successfulId, {
-    ownerId: 'owner', fileName: 'doc.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 50, s3Key: `key-${successfulId}`,
+    ownerId: 'owner', fileName: 'doc.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 50, s3Key: `key-${successfulId}`, completionClaimId: successfulId,
   });
   assert.equal(idempotent.file.currentVersionNumber, 2);
   assert.equal(Array.from(documents.keys()).filter((key) => key.startsWith('fileVersions/')).length, 2);
@@ -186,7 +203,7 @@ test('concurrent same-name new files allow one creator and reject the duplicate'
       expectedSize: 10, completionMetadata: { fileName: 'same.txt', extension: 'txt', mimeType: 'text/plain', expectedSize: 10 } }));
   }
   const create = (id: string) => db.commitUploadedFile('org', id, {
-    ownerId: 'owner', fileName: 'same.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 10, s3Key: `key-${id}`,
+    ownerId: 'owner', fileName: 'same.txt', extension: 'txt', mimeType: 'text/plain', actualSize: 10, s3Key: `key-${id}`, completionClaimId: id,
   });
   const outcomes = await Promise.allSettled([create('new-a'), create('new-b')]);
   assert.equal(outcomes.filter((result) => result.status === 'rejected').length, 1, outcomes.map((result) => result.status === 'rejected' ? `${result.reason.name}:${result.reason.message}` : 'ok').join('|'));
@@ -239,6 +256,24 @@ test('legacy active files are lazily registered and duplicate legacy names block
   assert.equal(documents.has('files/duplicate'), false);
 });
 
+test('clearAllData removes file and folder claims and permits names to be reused', async () => {
+  const db = new DatabaseStore();
+  const file = { id: 'clear-file', name: 'reusable.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 0,
+    folderId: null, organizationId: 'org', ownerId: 'owner', currentVersionNumber: 1, s3StorageKey: 'key',
+    tags: [], isDeleted: false, deletedAt: null, createdAt: '', updatedAt: '' } as import('../types.js').FileItem;
+  const folder = { id: 'clear-folder', name: 'Reusable', parentId: null, organizationId: 'org', ownerId: 'owner',
+    materializedPath: '/clear-folder/', isDeleted: false, deletedAt: null, createdAt: '', updatedAt: '' } as import('../types.js').Folder;
+  await db.saveFile(file);
+  await db.saveFolder(folder);
+  assert.equal(documents.size > 0, true);
+  await db.clearAllData();
+  assert.equal(Array.from(documents.keys()).some((key) => key.startsWith('fileNameClaims/')), false);
+  assert.equal(documents.has('files/clear-file'), false);
+  assert.equal(documents.has('folders/clear-folder'), false);
+  await db.saveFile({ ...file, id: 'new-file' });
+  await db.saveFolder({ ...folder, id: 'new-folder' });
+});
+
 test('root permission writes and their audit records commit together', async () => {
   const db = new DatabaseStore();
   const permission = { id: 'org_USER_alice', organizationId: 'org', granteeType: 'USER', granteeId: 'alice',
@@ -268,4 +303,31 @@ test('root permission writes and their audit records commit together', async () 
   await db.saveOrganizationRootPermissionWithAudit({ ...permission, grantedById: 'new-owner' },
     { ...audit, id: 'audit-current-owner', actorId: 'new-owner' });
   assert.equal(documents.has('organizationRootPermissions/org_USER_alice'), true);
+});
+
+test('a second database instance observes authoritative root permission revocation', async () => {
+  const firstInstance = new DatabaseStore();
+  const secondInstance = new DatabaseStore();
+  const permission = { id: 'org_USER_alice', organizationId: 'org', granteeType: 'USER', granteeId: 'alice',
+    permissionLevel: 'EDIT', grantedById: 'owner', createdAt: '' } as const;
+  seed(`organizationRootPermissions/${permission.id}`, permission as unknown as StoredDoc);
+  assert.equal((await secondInstance.getOrganizationRootPermissions('org')).length, 1);
+  const audit = { id: 'revoke', actorId: 'owner', action: 'ROOT_PERMISSION_REVOKED', resourceType: 'ORG', resourceId: 'org', details: {}, ipAddress: '', createdAt: '' } as const;
+  await firstInstance.deleteOrganizationRootPermissionWithAudit('org', permission.id, audit);
+  assert.deepEqual(await secondInstance.getOrganizationRootPermissions('org'), []);
+});
+
+test('cleanup finalization requires the current lease and claim and releases quota once', async () => {
+  const db = new DatabaseStore();
+  seed('organizations/org', organization({ uploadReservedBytes: 20 }));
+  seed('uploadQuotaReservations/cleanup-session', { organizationId: 'org', reservedBytes: 20 });
+  seed('uploadSessions/cleanup-session', { sessionId: 'cleanup-session', organizationId: 'org', status: 'aborting',
+    storageKey: 'object-key', cleanupLeaseId: 'lease-b', cleanupClaimId: 'claim-b', completionClaimId: 'claim-b',
+    cleanupLeaseExpiresAt: new Date(Date.now() + 60_000).toISOString() });
+  assert.equal(await db.finishUploadCleanup('org', 'cleanup-session', 'lease-a', 'claim-a', 'expired', {}), false);
+  assert.equal(documents.has('uploadQuotaReservations/cleanup-session'), true);
+  assert.equal(await db.finishUploadCleanup('org', 'cleanup-session', 'lease-b', 'claim-b', 'expired', {}), true);
+  assert.equal(documents.has('uploadQuotaReservations/cleanup-session'), false);
+  assert.equal(documents.get('organizations/org')?.uploadReservedBytes, 0);
+  assert.equal(await db.finishUploadCleanup('org', 'cleanup-session', 'lease-b', 'claim-b', 'expired', {}), false);
 });

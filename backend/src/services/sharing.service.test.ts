@@ -13,6 +13,7 @@ const db = {
   async refreshFilePermissions() { return this.filePermissions; },
   organizationRootPermissions: [] as import('../types.js').OrganizationRootPermission[],
   async getOrganizationRootPermissions(organizationId: string) {
+    if (failRootPermissionRead) throw new Error('Firestore unavailable');
     return this.organizationRootPermissions.filter((permission) => permission.organizationId === organizationId);
   },
   async saveOrganizationRootPermission(permission: import('../types.js').OrganizationRootPermission) {
@@ -49,6 +50,7 @@ let actualObjectSize = 20;
 let failQuotaReservation = false;
 let failObjectDelete = false;
 let failMetadataConflict = false;
+let failRootPermissionRead = false;
 
 mock.module(import.meta.resolve('../db.js'), { namedExports: { db } });
 mock.module(import.meta.resolve('./org.service.ts'), {
@@ -121,6 +123,7 @@ beforeEach(() => {
   failQuotaReservation = false;
   failObjectDelete = false;
   failMetadataConflict = false;
+  failRootPermissionRead = false;
 });
 
 after(() => mock.restoreAll());
@@ -210,6 +213,13 @@ test('root writes require explicit USER or active ORGANIZATION root permission',
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), true);
   activeMembers.delete('org:alice');
   assert.equal(await sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), false);
+});
+
+test('root permission read failure never falls back to a stale cached grant', async () => {
+  db.organizationRootPermissions.push({ id: 'stale', organizationId: 'org', granteeType: 'USER', granteeId: 'alice',
+    permissionLevel: 'EDIT', grantedById: 'owner', createdAt: '' });
+  failRootPermissionRead = true;
+  await assert.rejects(() => sharing.hasOrganizationRootPermission('alice', 'org', 'EDIT'), /Firestore unavailable/);
 });
 
 test('organization owners can grant and revoke root permissions through the service', async () => {

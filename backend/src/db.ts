@@ -347,7 +347,7 @@ export class DatabaseStore {
     this.organizations.set(org.id, org);
   }
 
-  public async reserveUploadQuota(organizationId: string, reservationId: string, reservedBytes: number): Promise<void> {
+  public async reserveUploadQuota(organizationId: string, reservationId: string, reservedBytes: number, completionClaimId?: string): Promise<void> {
     if (!Number.isSafeInteger(reservedBytes) || reservedBytes < 0) throw new UploadError('INVALID', 'Upload size is invalid.');
     const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
@@ -360,6 +360,11 @@ export class DatabaseStore {
       if (!sessionSnapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
       const session = sessionSnapshot.data() as UploadSession;
       if (session.sessionId !== reservationId || session.organizationId !== organizationId
+        || (completionClaimId !== undefined && (session.completionClaimId !== completionClaimId
+          || (session.cleanupLeaseId && session.cleanupClaimId !== completionClaimId)))
+        || (completionClaimId !== undefined && (session.cleanupLeaseId
+          ? !session.cleanupLeaseExpiresAt || Date.parse(session.cleanupLeaseExpiresAt) <= Date.now()
+          : !session.completionLeaseExpiresAt || Date.parse(session.completionLeaseExpiresAt) <= Date.now()))
         || !['completing', 'recovery_required'].includes(session.status)
         || session.objectCompleted !== true || !Number.isSafeInteger(session.actualObjectSize) || session.actualObjectSize! < 0
         || (session.baseFileSize !== undefined && session.baseFileSize !== null
@@ -400,7 +405,7 @@ export class DatabaseStore {
   public async commitUploadedFile(
     orgId: string,
     reservationId: string,
-    input: { ownerId: string; fileName: string; extension: string; mimeType: string; actualSize: number; s3Key: string; completionClaimId?: string },
+    input: { ownerId: string; fileName: string; extension: string; mimeType: string; actualSize: number; s3Key: string; completionClaimId: string },
   ): Promise<{ organization: Organization; file: FileItem; version: FileVersion }> {
     const organizationRef = adminFirestore.collection('organizations').doc(orgId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
@@ -430,7 +435,10 @@ export class DatabaseStore {
       if (!Number.isSafeInteger(input.actualSize) || input.actualSize < 0
         || session.sessionId !== reservationId || session.organizationId !== orgId
         || session.storageKey !== input.s3Key || session.ownerUid !== input.ownerId
-        || (input.completionClaimId !== undefined && session.completionClaimId !== input.completionClaimId)
+        || session.completionClaimId !== input.completionClaimId
+        || (session.cleanupLeaseId
+          ? session.cleanupClaimId !== input.completionClaimId || !session.cleanupLeaseExpiresAt || Date.parse(session.cleanupLeaseExpiresAt) <= Date.now()
+          : !session.completionLeaseExpiresAt || Date.parse(session.completionLeaseExpiresAt) <= Date.now())
         || session.completionMetadata?.fileName !== input.fileName
         || session.completionMetadata?.extension !== input.extension
         || session.completionMetadata?.mimeType !== input.mimeType
@@ -533,23 +541,43 @@ export class DatabaseStore {
     return result;
   }
 
-  public async markUploadObjectCompleted(sessionId: string, actualObjectSize: number): Promise<void> {
+  public async markUploadObjectCompleted(sessionId: string, actualObjectSize: number, completionClaimId?: string): Promise<void> {
     if (!Number.isSafeInteger(actualObjectSize) || actualObjectSize < 0) throw new UploadError('INVALID', 'Completed object size is invalid.');
     const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
     await adminFirestore.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(sessionRef);
       if (!snapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
       const session = snapshot.data() as UploadSession;
-      if (!['completing', 'recovery_required'].includes(session.status)) throw new UploadError('CONFLICT', 'Upload session cannot be finalized.');
+      if (!['completing', 'recovery_required'].includes(session.status)
+        || (completionClaimId !== undefined && (session.completionClaimId !== completionClaimId
+          || (session.cleanupLeaseId && session.cleanupClaimId !== completionClaimId)))
+        || (completionClaimId !== undefined && (session.cleanupLeaseId
+          ? !session.cleanupLeaseExpiresAt || Date.parse(session.cleanupLeaseExpiresAt) <= Date.now()
+          : !session.completionLeaseExpiresAt || Date.parse(session.completionLeaseExpiresAt) <= Date.now()))) throw new UploadError('CONFLICT', 'Upload session cannot be finalized.');
       transaction.update(sessionRef, { objectCompleted: true, actualObjectSize, status: 'completing', updatedAt: new Date().toISOString() });
     });
   }
 
-  public async renewUploadCompletionLease(sessionId: string): Promise<void> {
+  public async ownsUploadCompletionClaim(sessionId: string, completionClaimId: string): Promise<boolean> {
+    const snapshot = await adminFirestore.collection('uploadSessions').doc(sessionId).get();
+    if (!snapshot.exists) return false;
+    const session = snapshot.data() as UploadSession;
+    if (session.status !== 'completing' || session.completionClaimId !== completionClaimId) return false;
+    if (session.cleanupLeaseId) return session.cleanupClaimId === completionClaimId
+      && Boolean(session.cleanupLeaseExpiresAt && Date.parse(session.cleanupLeaseExpiresAt) > Date.now());
+    return Boolean(session.completionLeaseExpiresAt && Date.parse(session.completionLeaseExpiresAt) > Date.now());
+  }
+
+  public async renewUploadCompletionLease(sessionId: string, completionClaimId?: string): Promise<void> {
     const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
     await adminFirestore.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(sessionRef);
-      if (!snapshot.exists || snapshot.data()?.status !== 'completing') throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
+      if (!snapshot.exists || snapshot.data()?.status !== 'completing'
+        || (completionClaimId !== undefined && snapshot.data()?.completionClaimId !== completionClaimId)
+        || (snapshot.data()?.cleanupLeaseId && snapshot.data()?.cleanupClaimId !== completionClaimId)
+        || (completionClaimId !== undefined && (snapshot.data()?.cleanupLeaseId
+          ? !snapshot.data()?.cleanupLeaseExpiresAt || Date.parse(snapshot.data()?.cleanupLeaseExpiresAt) <= Date.now()
+          : !snapshot.data()?.completionLeaseExpiresAt || Date.parse(snapshot.data()?.completionLeaseExpiresAt) <= Date.now()))) throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
       const now = Date.now();
       transaction.update(sessionRef, {
         completionLeaseExpiresAt: new Date(now + 60 * 60 * 1000).toISOString(), updatedAt: new Date(now).toISOString(),
@@ -557,7 +585,7 @@ export class DatabaseStore {
     });
   }
 
-  public async setUploadSessionState(sessionId: string, status: UploadSession['status'], details: Record<string, unknown> = {}): Promise<void> {
+  public async setUploadSessionState(sessionId: string, status: UploadSession['status'], details: Record<string, unknown> = {}, expectedClaimId?: string): Promise<void> {
     const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
     const allowed: Record<UploadSession['status'], UploadSession['status'][]> = {
       active: ['completing', 'aborting', 'failed', 'expired'],
@@ -570,6 +598,11 @@ export class DatabaseStore {
       const snapshot = await transaction.get(sessionRef);
       if (!snapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
       const current = snapshot.data()?.status as UploadSession['status'];
+      const data = snapshot.data() as UploadSession;
+      if (expectedClaimId !== undefined && (data.completionClaimId !== expectedClaimId
+        || (data.cleanupLeaseId && data.cleanupClaimId !== expectedClaimId)
+        || (data.cleanupLeaseId ? !data.cleanupLeaseExpiresAt || Date.parse(data.cleanupLeaseExpiresAt) <= Date.now()
+          : !data.completionLeaseExpiresAt || Date.parse(data.completionLeaseExpiresAt) <= Date.now()))) throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
       if (current === status) return;
       if (!allowed[current]?.includes(status)) throw new UploadError('CONFLICT', 'Upload session state transition is invalid.');
       transaction.update(sessionRef, { status, ...details, updatedAt: new Date().toISOString() });
@@ -599,8 +632,53 @@ export class DatabaseStore {
     if (cached && updatedReserved !== undefined) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });
   }
 
+  /** Fenced terminal cleanup plus one-time reservation release. */
+  public async finishUploadCleanup(
+    organizationId: string, sessionId: string, leaseId: string, claimId: string,
+    status: 'expired', details: Record<string, unknown>,
+  ): Promise<boolean> {
+    const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
+    const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(sessionId);
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
+    const result = await adminFirestore.runTransaction(async (transaction) => {
+      const [sessionSnapshot, reservationSnapshot, organizationSnapshot] = await Promise.all([
+        transaction.get(sessionRef), transaction.get(reservationRef), transaction.get(organizationRef),
+      ]);
+      if (!sessionSnapshot.exists) return false;
+      const session = sessionSnapshot.data() as UploadSession;
+      if (!['active', 'aborting', 'completing', 'failed', 'recovery_required'].includes(session.status)
+        || session.cleanupLeaseId !== leaseId || session.cleanupClaimId !== claimId || session.completionClaimId !== claimId
+        || !session.cleanupLeaseExpiresAt || Date.parse(session.cleanupLeaseExpiresAt) <= Date.now()) return false;
+      const committedObject = await transaction.get(adminFirestore.collection('files').where('s3StorageKey', '==', session.storageKey));
+      if (!committedObject.empty || session.resultFileId || session.resultVersionId) return false;
+      let remainingReserved: number | undefined;
+      if (reservationSnapshot.exists) {
+        if (!organizationSnapshot.exists) throw new UploadError('NOT_FOUND', 'Organization not found during upload cleanup.');
+        const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
+        const reservation = reservationSnapshot.data() as { organizationId: string; reservedBytes: number };
+        if (reservation.organizationId !== organizationId || !Number.isSafeInteger(reservation.reservedBytes) || reservation.reservedBytes < 0) {
+          throw new UploadError('CONFLICT', 'Upload quota reservation is invalid.');
+        }
+        const current = organization.uploadReservedBytes || 0;
+        if (!Number.isSafeInteger(current) || current < reservation.reservedBytes) throw new UploadError('CONFLICT', 'Upload quota reservation accounting is invalid.');
+        remainingReserved = current - reservation.reservedBytes;
+        transaction.update(organizationRef, { uploadReservedBytes: remainingReserved });
+        transaction.delete(reservationRef);
+      }
+      transaction.update(sessionRef, { ...details, status, cleanupLeaseId: null, cleanupLeaseExpiresAt: null,
+        cleanupClaimId: null, nextRetryAt: null, updatedAt: new Date().toISOString() });
+      return { ok: true, remainingReserved };
+    });
+    if (!result) return false;
+    if (result.remainingReserved !== undefined) {
+      const cached = this.organizations.get(organizationId);
+      if (cached) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: result.remainingReserved });
+    }
+    return true;
+  }
+
   /** Atomically make a compensated upload terminal and release its reservation. */
-  public async failUploadAndReleaseQuota(organizationId: string, sessionId: string, failureMessage: string): Promise<void> {
+  public async failUploadAndReleaseQuota(organizationId: string, sessionId: string, failureMessage: string, expectedClaimId?: string): Promise<void> {
     const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(sessionId);
     const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
@@ -610,6 +688,11 @@ export class DatabaseStore {
       ]);
       if (!sessionSnapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
       const status = sessionSnapshot.data()?.status as UploadSession['status'];
+      const session = sessionSnapshot.data() as UploadSession;
+      if (expectedClaimId !== undefined && (session.completionClaimId !== expectedClaimId
+        || (session.cleanupLeaseId && session.cleanupClaimId !== expectedClaimId)
+        || (session.cleanupLeaseId ? !session.cleanupLeaseExpiresAt || Date.parse(session.cleanupLeaseExpiresAt) <= Date.now()
+          : !session.completionLeaseExpiresAt || Date.parse(session.completionLeaseExpiresAt) <= Date.now()))) throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
       if (!['completing', 'recovery_required', 'failed'].includes(status)) {
         throw new UploadError('CONFLICT', 'Upload session cannot be failed from its current state.');
       }
@@ -722,31 +805,48 @@ export class DatabaseStore {
   }
 
   public async clearAllData() {
-    try {
-      for (const fileId of Array.from(this.files.keys())) {
-        await deleteDoc(doc(firestoreDb, 'files', fileId)).catch(() => {});
-      }
-      this.files.clear();
-
-      for (const folderId of Array.from(this.folders.keys())) {
-        await deleteDoc(doc(firestoreDb, 'folders', folderId)).catch(() => {});
-      }
-      this.folders.clear();
-
-      for (const ver of this.fileVersions) {
-        await deleteDoc(doc(firestoreDb, 'fileVersions', ver.id)).catch(() => {});
-      }
-      this.fileVersions = [];
-
-      for (const org of this.organizations.values()) {
-        org.storageUsedBytes = 0;
-        await setDoc(doc(firestoreDb, 'organizations', org.id), org).catch(() => {});
-      }
-
-      console.log('Successfully cleared all drive data.');
-    } catch (err) {
-      console.error('Error in clearAllData:', err);
+    const [files, folders, versions, claims] = await Promise.all([
+      adminFirestore.collection('files').get(), adminFirestore.collection('folders').get(),
+      adminFirestore.collection('fileVersions').get(), adminFirestore.collection('fileNameClaims').get(),
+    ]);
+    const claimByResource = new Map<string, any>();
+    for (const claim of claims.docs) {
+      const data = claim.data();
+      const resourceId = data.resourceId ?? data.fileId;
+      if (resourceId !== undefined) claimByResource.set(String(resourceId), claim.ref);
     }
+    const groups: any[][] = [];
+    for (const file of files.docs) {
+      const claimRef = claimByResource.get(file.id);
+      groups.push(claimRef ? [file.ref, claimRef] : [file.ref]);
+    }
+    for (const folder of folders.docs) {
+      const claimRef = claimByResource.get(folder.id);
+      groups.push(claimRef ? [folder.ref, claimRef] : [folder.ref]);
+    }
+    for (const version of versions.docs) groups.push([version.ref]);
+    const pairedClaims = new Set(groups.flatMap((group) => group.slice(1)));
+    for (const claim of claims.docs) if (!pairedClaims.has(claim.ref)) groups.push([claim.ref]);
+
+    // Each file/folder and its claim share a batch group. Batches stay below the
+    // Firestore 500-write limit; a failed operation cannot orphan a claim for a
+    // resource whose own batch was committed.
+    let batch = adminFirestore.batch();
+    let writes = 0;
+    for (const group of groups) {
+      if (writes + group.length > 400) { await batch.commit(); batch = adminFirestore.batch(); writes = 0; }
+      for (const ref of group) batch.delete(ref);
+      writes += group.length;
+    }
+    if (writes) await batch.commit();
+
+    for (const organization of this.organizations.values()) {
+      await setDoc(doc(firestoreDb, 'organizations', organization.id), { ...organization, storageUsedBytes: 0 });
+    }
+    this.files.clear();
+    this.folders.clear();
+    this.fileVersions = [];
+    console.log('Successfully cleared all drive data.');
   }
 
   public async saveFileVersion(version: FileVersion) {
