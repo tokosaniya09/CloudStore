@@ -10,6 +10,7 @@ const db = {
   files: new Map<string, FileItem>(),
   folders: new Map<string, Folder>(),
   filePermissions: [] as FilePermission[],
+  async refreshFilePermissions() { return this.filePermissions; },
   organizationRootPermissions: [] as import('../types.js').OrganizationRootPermission[],
   async getOrganizationRootPermissions(organizationId: string) {
     return this.organizationRootPermissions.filter((permission) => permission.organizationId === organizationId);

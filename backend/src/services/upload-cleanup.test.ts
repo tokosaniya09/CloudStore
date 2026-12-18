@@ -12,6 +12,8 @@ let finalizeCalls = 0;
 let abortFailureCount = 0;
 let objectPresent = false;
 let beforeTransaction: (() => void) | undefined;
+let authorizedTarget: (string | null | undefined)[] = [];
+let targetAuthorization = true;
 
 const makeSession = (sessionId: string, overrides: Partial<UploadSession> = {}) => ({
   sessionId, ownerUid: 'owner', organizationId: 'org', folderId: null,
@@ -68,14 +70,16 @@ const dependencies = () => {
         return {};
       },
     },
-    sharing: { async getEffectivePermission() { return null; } },
-    authorizeTarget: async () => true,
+    authorizeTarget: async (_userId: string, _org: string, _folder: string | null, targetFileId?: string | null) => {
+      authorizedTarget.push(targetFileId); return targetAuthorization;
+    },
   } as never;
 };
 
 beforeEach(() => {
   sessions.clear(); abortCalls = 0; releaseCalls = 0; deleteCalls = 0; finalizeCalls = 0;
   abortFailureCount = 0; objectPresent = false; beforeTransaction = undefined;
+  authorizedTarget = []; targetAuthorization = true;
 });
 test('expired active sessions abort and release quota once; repeated cleanup is idempotent', async () => {
   sessions.set('active', makeSession('active'));
@@ -94,9 +98,22 @@ test('failed S3 abort stays retryable and cleanup can succeed on a later run', a
   const now = new Date('2026-01-01T00:00:00.000Z');
   assert.deepEqual(await cleanupExpiredUploads(dependencies(), now), { expired: 0, skipped: 0, failed: 1 });
   assert.equal(sessions.get('retry')?.status, 'failed');
-  assert.deepEqual(await cleanupExpiredUploads(dependencies(), now), { expired: 1, skipped: 0, failed: 0 });
+  assert.ok(sessions.get('retry')?.nextRetryAt);
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date(now.getTime() + 2 * 60 * 1000)), { expired: 1, skipped: 0, failed: 0 });
   assert.equal(abortCalls, 2);
   assert.equal(releaseCalls, 1);
+});
+
+test('recovery retries are eligible before original expiry and respect nextRetryAt', async () => {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  sessions.set('early-retry', makeSession('early-retry', {
+    status: 'recovery_required', expiresAt: '2026-02-01T00:00:00.000Z',
+    nextRetryAt: '2026-01-01T00:01:00.000Z', cleanupAttemptCount: 1,
+  }));
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), now), { expired: 0, skipped: 0, failed: 0 });
+  assert.equal(abortCalls, 0);
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date(now.getTime() + 60_000)), { expired: 1, skipped: 0, failed: 0 });
+  assert.equal(abortCalls, 1);
 });
 
 test('cleanup skips sessions concurrently claimed by completion or abort', async () => {
@@ -141,6 +158,21 @@ test('known completed objects recover metadata without being deleted', async () 
   assert.equal(deleteCalls, 0);
   assert.equal(releaseCalls, 0);
   assert.equal(sessions.get('completed')?.status, 'completed');
+});
+
+test('recovery rechecks file and destination authorization and compensates revoked access', async () => {
+  objectPresent = true;
+  targetAuthorization = false;
+  sessions.set('revoked-target', makeSession('revoked-target', {
+    status: 'recovery_required', targetFileId: 'target-file', objectCompleted: true, actualObjectSize: 12,
+    completionMetadata: { fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', expectedSize: 12 },
+  }));
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 1, skipped: 0, failed: 0 });
+  assert.deepEqual(authorizedTarget, ['target-file']);
+  assert.equal(finalizeCalls, 0);
+  assert.equal(deleteCalls, 1);
+  assert.equal(releaseCalls, 1);
 });
 
 test('missing completed objects abort idempotently; already-aborted S3 sessions still expire', async () => {

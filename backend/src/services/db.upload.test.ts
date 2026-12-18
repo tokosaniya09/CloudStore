@@ -63,6 +63,7 @@ mock.module(import.meta.resolve('firebase/firestore'), {
 });
 mock.module(import.meta.resolve('../lib/firebase-admin.ts'), { namedExports: { adminFirestore } });
 const { DatabaseStore } = await import('../db.js');
+const { filenameClaimId, normalizeFilename } = await import('./filename-identity.ts');
 
 const organization = (overrides: Record<string, unknown> = {}) => ({
   id: 'org', name: 'Organization', ownerId: 'owner', storageQuotaBytes: 100, storageUsedBytes: 0,
@@ -195,6 +196,47 @@ test('concurrent same-name new files allow one creator and reject the duplicate'
   const successfulId = outcomes.findIndex((result) => result.status === 'fulfilled') === 0 ? 'new-a' : 'new-b';
   await db.releaseUploadQuota('org', successfulId === 'new-a' ? 'new-b' : 'new-a');
   assert.equal(documents.get('organizations/org')?.uploadReservedBytes, 0);
+});
+
+test('filename normalization is trimmed, case-insensitive, Unicode NFC, and scoped by org and folder', async () => {
+  assert.equal(normalizeFilename('  Café.TXT '), normalizeFilename('cafe\u0301.txt'));
+  assert.notEqual(filenameClaimId('org', null, 'name'), filenameClaimId('other-org', null, 'name'));
+  assert.notEqual(filenameClaimId('org', 'folder-a', 'name'), filenameClaimId('org', 'folder-b', 'name'));
+  assert.notEqual(filenameClaimId('org', null, 'name'), filenameClaimId('org', 'root', 'name'));
+  const db = new DatabaseStore();
+  const makeFile = (id: string, name: string, overrides: Record<string, unknown> = {}) => ({
+    id, name, extension: 'txt', mimeType: 'text/plain', sizeBytes: 0, folderId: null, organizationId: 'org',
+    ownerId: 'owner', currentVersionNumber: 1, s3StorageKey: `${id}-key`, tags: [], isDeleted: false,
+    deletedAt: null, createdAt: '', updatedAt: '', ...overrides,
+  }) as import('../types.js').FileItem;
+  await db.saveFile(makeFile('first', 'Café.txt'));
+  await assert.rejects(() => db.saveFile(makeFile('second', ' café.TXT ')), (error: { code?: string }) => error.code === 'CONFLICT');
+  await db.saveFile(makeFile('different-folder', 'Café.txt', { folderId: 'folder-a' }));
+  await db.saveFile(makeFile('different-org', 'Café.txt', { organizationId: 'org-2' }));
+  await db.saveFile(makeFile('rename', 'before.txt'));
+  await assert.rejects(() => db.saveFile(makeFile('rename', 'café.TXT')), (error: { code?: string }) => error.code === 'CONFLICT');
+  await db.saveFile(makeFile('rename', 'after.txt'));
+  assert.equal(documents.get(`fileNameClaims/${filenameClaimId('org', null, 'before.txt')}`), undefined);
+  assert.equal(documents.get(`fileNameClaims/${filenameClaimId('org', null, 'after.txt')}`)?.resourceId, 'rename');
+  await db.saveFile(makeFile('first', 'Café.txt', { isDeleted: true }));
+  await db.saveFile(makeFile('replacement', 'CAFÉ.TXT'));
+  await assert.rejects(() => db.saveFile(makeFile('first', 'Café.txt')), (error: { code?: string }) => error.code === 'CONFLICT');
+  await db.removeFile('replacement');
+  assert.equal(documents.has(`fileNameClaims/${filenameClaimId('org', null, 'café.txt')}`), false);
+});
+
+test('legacy active files are lazily registered and duplicate legacy names block writes', async () => {
+  const db = new DatabaseStore();
+  const legacy = { id: 'legacy', name: 'Legacy.txt', organizationId: 'org', folderId: null, isDeleted: false,
+    extension: 'txt', mimeType: 'text/plain', sizeBytes: 1, ownerId: 'owner', currentVersionNumber: 1,
+    s3StorageKey: 'legacy-key', tags: [], deletedAt: null, createdAt: '', updatedAt: '' };
+  seed('files/legacy', legacy);
+  const file = { ...legacy, id: 'another', name: 'another.txt' };
+  await db.saveFile(file as import('../types.js').FileItem);
+  assert.equal(documents.get(`fileNameClaims/${filenameClaimId('org', null, 'another.txt')}`)?.resourceId, 'another');
+  await assert.rejects(() => db.saveFile({ ...file, id: 'duplicate', name: ' LEGACY.TXT ' } as import('../types.js').FileItem),
+    (error: { code?: string }) => error.code === 'CONFLICT');
+  assert.equal(documents.has('files/duplicate'), false);
 });
 
 test('root permission writes and their audit records commit together', async () => {

@@ -130,6 +130,12 @@ export interface UploadSession {
   cleanupOutcome?: string;
   cleanupCompletedAt?: string;
   cleanupFailureAt?: string;
+  cleanupAttemptCount?: number;
+  nextRetryAt?: string;
+  cleanupLastAttemptAt?: string;
+  cleanupFailureReason?: string;
+  cleanupLeaseId?: string;
+  cleanupLeaseExpiresAt?: string;
   resultFileId?: string;
   resultVersionId?: string;
 }
@@ -180,6 +186,7 @@ export interface FileUploadInitRequest {
 
 export interface FileUploadCompleteRequest {
   reservationId: string;
+  completionClaimId?: string;
   uploadId: string;
   s3Key: string;
   fileName: string;

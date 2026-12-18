@@ -25,6 +25,7 @@ import {
   UploadSession,
 } from './types.js';
 import { UploadError } from './services/upload-errors.js';
+import { filenameClaimId, normalizeFilename } from './services/filename-identity.ts';
 import { adminFirestore } from './lib/firebase-admin.ts';
 import type { UserRecord } from 'firebase-admin/auth';
 
@@ -197,6 +198,12 @@ export class DatabaseStore {
   public async saveFilePermission(permission: FilePermission): Promise<void> {
     await setDoc(doc(firestoreDb, 'filePermissions', permission.id), permission);
     this.filePermissions.push(permission);
+  }
+
+  public async refreshFilePermissions(): Promise<FilePermission[]> {
+    const snapshot = await adminFirestore.collection('filePermissions').get();
+    this.filePermissions = snapshot.docs.map((document) => document.data() as FilePermission);
+    return this.filePermissions;
   }
 
   public async saveOrganizationRootPermission(permission: OrganizationRootPermission): Promise<void> {
@@ -393,7 +400,7 @@ export class DatabaseStore {
   public async commitUploadedFile(
     orgId: string,
     reservationId: string,
-    input: { ownerId: string; fileName: string; extension: string; mimeType: string; actualSize: number; s3Key: string },
+    input: { ownerId: string; fileName: string; extension: string; mimeType: string; actualSize: number; s3Key: string; completionClaimId?: string },
   ): Promise<{ organization: Organization; file: FileItem; version: FileVersion }> {
     const organizationRef = adminFirestore.collection('organizations').doc(orgId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
@@ -423,6 +430,7 @@ export class DatabaseStore {
       if (!Number.isSafeInteger(input.actualSize) || input.actualSize < 0
         || session.sessionId !== reservationId || session.organizationId !== orgId
         || session.storageKey !== input.s3Key || session.ownerUid !== input.ownerId
+        || (input.completionClaimId !== undefined && session.completionClaimId !== input.completionClaimId)
         || session.completionMetadata?.fileName !== input.fileName
         || session.completionMetadata?.extension !== input.extension
         || session.completionMetadata?.mimeType !== input.mimeType
@@ -434,19 +442,32 @@ export class DatabaseStore {
         .where('organizationId', '==', orgId)
         .where('folderId', '==', session.folderId || null);
       const filesSnapshot = await transaction.get(filesQuery);
+      const claimId = filenameClaimId(orgId, session.folderId || null, input.fileName);
+      const claimRef = adminFirestore.collection('fileNameClaims').doc(claimId);
+      const claimSnapshot = await transaction.get(claimRef);
       const current = orgSnapshot.data() as Organization & { uploadReservedBytes?: number };
       const reservation = reservationSnapshot.data() as { reservedBytes: number };
       const existingDoc = filesSnapshot.docs.find((document) => {
         const candidate = document.data() as FileItem;
-        return !candidate.isDeleted && candidate.name.toLowerCase() === input.fileName.toLowerCase();
+        return !candidate.isDeleted && normalizeFilename(candidate.name) === normalizeFilename(input.fileName);
+      });
+      const matchingActiveFiles = filesSnapshot.docs.filter((document) => {
+        const candidate = document.data() as FileItem;
+        return !candidate.isDeleted && normalizeFilename(candidate.name) === normalizeFilename(input.fileName);
       });
       const existing = existingDoc?.data() as FileItem | undefined;
+      if (matchingActiveFiles.length > 1) throw new UploadError('CONFLICT', 'Legacy duplicate filenames exist in this directory; resolve them before uploading.');
       if (session.targetFileId) {
         if (!existing || existing.id !== session.targetFileId || existing.currentVersionNumber !== session.baseVersionNumber) {
           throw new UploadError('CONFLICT', 'File changed after upload began.');
         }
+        if (claimSnapshot.exists && claimSnapshot.data()?.resourceId !== session.targetFileId) {
+          throw new UploadError('CONFLICT', 'A file with this name already exists in this directory.');
+        }
       } else if (existing) {
         throw new UploadError('CONFLICT', 'A file with this name was created after upload began.');
+      } else if (claimSnapshot.exists) {
+        throw new UploadError('CONFLICT', 'A file with this name already exists in this directory.');
       }
       if (session.targetFileId && existing && existing.sizeBytes !== session.baseFileSize) {
         throw new UploadError('CONFLICT', 'File size changed after upload began.');
@@ -501,6 +522,7 @@ export class DatabaseStore {
       if (existing) transaction.update(fileRef, file);
       else transaction.create(fileRef, file);
       transaction.create(versionRef, version);
+      if (!claimSnapshot.exists) transaction.create(claimRef, { organizationId: orgId, folderId: session.folderId || null, normalizedFilename: normalizeFilename(input.fileName), resourceId: file.id, resourceType: 'FILE' });
       transaction.delete(reservationRef);
       transaction.update(sessionRef, { status: 'completed', resultFileId: file.id, resultVersionId: version.id, completedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
       return { organization: updated, file, version };
@@ -609,22 +631,93 @@ export class DatabaseStore {
   }
 
   public async saveFolder(folder: Folder) {
-    await setDoc(doc(firestoreDb, 'folders', folder.id), folder);
+    const folderRef = adminFirestore.collection('folders').doc(folder.id);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(folderRef);
+      const current = snapshot.exists ? snapshot.data() as Folder : undefined;
+      const oldActive = current && !current.isDeleted;
+      const newActive = !folder.isDeleted;
+      const oldId = oldActive ? filenameClaimId(current.organizationId, current.parentId, current.name, 'FOLDER') : null;
+      const newId = newActive ? filenameClaimId(folder.organizationId, folder.parentId, folder.name, 'FOLDER') : null;
+      const oldRef = oldId ? adminFirestore.collection('fileNameClaims').doc(oldId) : null;
+      const newRef = newId ? adminFirestore.collection('fileNameClaims').doc(newId) : null;
+      const oldClaim = oldRef ? await transaction.get(oldRef) : null;
+      const newClaim = newRef && newId !== oldId ? await transaction.get(newRef) : oldClaim;
+      let legacyCollision = false;
+      if (newActive && newRef && !newClaim?.exists) {
+        const query = adminFirestore.collection('folders').where('organizationId', '==', folder.organizationId).where('parentId', '==', folder.parentId);
+        const siblings = await transaction.get(query);
+        legacyCollision = siblings.docs.some((entry) => {
+          const candidate = entry.data() as Folder;
+          return candidate.id !== folder.id && !candidate.isDeleted && normalizeFilename(candidate.name) === normalizeFilename(folder.name);
+        });
+      }
+      if (newActive && newClaim?.exists && newClaim.data()?.resourceId !== folder.id) throw new UploadError('CONFLICT', 'A folder with this name already exists in this directory.');
+      if (legacyCollision) throw new UploadError('CONFLICT', 'A legacy folder already uses this name; resolve the duplicate before retrying.');
+      if (oldRef && oldClaim?.exists && oldClaim.data()?.resourceId === folder.id && oldId !== newId) transaction.delete(oldRef);
+      if (newRef && !newClaim?.exists) transaction.create(newRef, { organizationId: folder.organizationId, folderId: folder.parentId,
+        normalizedFilename: normalizeFilename(folder.name), resourceId: folder.id, resourceType: 'FOLDER' });
+      transaction.set(folderRef, folder);
+    });
     this.folders.set(folder.id, folder);
   }
 
   public async removeFolder(folderId: string) {
-    await deleteDoc(doc(firestoreDb, 'folders', folderId));
+    const folderRef = adminFirestore.collection('folders').doc(folderId);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(folderRef);
+      if (!snapshot.exists) return;
+      const folder = snapshot.data() as Folder;
+      const claimRef = adminFirestore.collection('fileNameClaims').doc(filenameClaimId(folder.organizationId, folder.parentId, folder.name, 'FOLDER'));
+      const claim = await transaction.get(claimRef);
+      if (claim.exists && claim.data()?.resourceId === folderId) transaction.delete(claimRef);
+      transaction.delete(folderRef);
+    });
     this.folders.delete(folderId);
   }
 
   public async saveFile(file: FileItem) {
-    await setDoc(doc(firestoreDb, 'files', file.id), file);
+    const fileRef = adminFirestore.collection('files').doc(file.id);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const currentSnapshot = await transaction.get(fileRef);
+      const current = currentSnapshot.exists ? currentSnapshot.data() as FileItem : undefined;
+      const oldActive = current && !current.isDeleted;
+      const newActive = !file.isDeleted;
+      const oldClaimId = oldActive ? filenameClaimId(current.organizationId, current.folderId, current.name) : null;
+      const newClaimId = newActive ? filenameClaimId(file.organizationId, file.folderId, file.name) : null;
+      const oldClaimRef = oldClaimId ? adminFirestore.collection('fileNameClaims').doc(oldClaimId) : null;
+      const newClaimRef = newClaimId ? adminFirestore.collection('fileNameClaims').doc(newClaimId) : null;
+      const oldClaim = oldClaimRef ? await transaction.get(oldClaimRef) : null;
+      const newClaim = newClaimRef && newClaimId !== oldClaimId ? await transaction.get(newClaimRef) : oldClaim;
+      let legacyCollision = false;
+      if (newActive && newClaimRef && !newClaim?.exists) {
+        const query = adminFirestore.collection('files').where('organizationId', '==', file.organizationId).where('folderId', '==', file.folderId);
+        const siblings = await transaction.get(query);
+        legacyCollision = siblings.docs.some((entry) => {
+          const candidate = entry.data() as FileItem;
+          return candidate.id !== file.id && !candidate.isDeleted && normalizeFilename(candidate.name) === normalizeFilename(file.name);
+        });
+      }
+      if (newActive && newClaim?.exists && newClaim.data()?.resourceId !== file.id) throw new UploadError('CONFLICT', 'A file with this name already exists in this directory.');
+      if (legacyCollision) throw new UploadError('CONFLICT', 'A legacy file already uses this name; resolve the duplicate before retrying.');
+      if (oldClaimRef && oldClaim?.exists && oldClaim.data()?.resourceId === file.id && oldClaimId !== newClaimId) transaction.delete(oldClaimRef);
+      if (newClaimRef && !newClaim?.exists) transaction.create(newClaimRef, { organizationId: file.organizationId, folderId: file.folderId, normalizedFilename: normalizeFilename(file.name), resourceId: file.id, resourceType: 'FILE' });
+      transaction.set(fileRef, file);
+    });
     this.files.set(file.id, file);
   }
 
   public async removeFile(fileId: string) {
-    await deleteDoc(doc(firestoreDb, 'files', fileId));
+    const fileRef = adminFirestore.collection('files').doc(fileId);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(fileRef);
+      if (!snapshot.exists) return;
+      const file = snapshot.data() as FileItem;
+      const claimRef = adminFirestore.collection('fileNameClaims').doc(filenameClaimId(file.organizationId, file.folderId, file.name));
+      const claim = await transaction.get(claimRef);
+      if (claim.exists && claim.data()?.resourceId === fileId) transaction.delete(claimRef);
+      transaction.delete(fileRef);
+    });
     this.files.delete(fileId);
   }
 

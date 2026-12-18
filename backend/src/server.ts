@@ -20,6 +20,7 @@ import { requireOrganizationMembership } from './middleware/organization.middlew
 import { requireFilePermission } from './middleware/file-permission.middleware.ts';
 import { UploadError, uploadErrorResponse } from './services/upload-errors.ts';
 import { cleanupExpiredUploads as runUploadCleanup } from './services/upload-cleanup.service.ts';
+import { normalizeFilename } from './services/filename-identity.ts';
 
 async function startServer() {
   await db.init();
@@ -75,17 +76,20 @@ async function startServer() {
   });
 
   const authorizeUploadTarget = async (userId: string, organizationId: string, folderId: string | null, targetFileId?: string | null): Promise<boolean> => {
-    if (!db.organizations.has(organizationId)) return false;
+    const organizationSnapshot = await adminFirestore.collection('organizations').doc(organizationId).get();
+    if (!organizationSnapshot.exists) return false;
     let fileAllowed = true;
     if (targetFileId) {
-      const file = db.files.get(targetFileId);
-      if (!file || file.organizationId !== organizationId || file.isDeleted) return false;
+      const fileSnapshot = await adminFirestore.collection('files').doc(targetFileId).get();
+      const file = fileSnapshot.data();
+      if (!fileSnapshot.exists || file?.organizationId !== organizationId || file?.isDeleted) return false;
       fileAllowed = ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, targetFileId)) || '');
     }
     let destinationAllowed: boolean;
     if (folderId) {
-      const folder = db.folders.get(folderId);
-      if (!folder || folder.organizationId !== organizationId || folder.isDeleted) return false;
+      const folderSnapshot = await adminFirestore.collection('folders').doc(folderId).get();
+      const folder = folderSnapshot.data();
+      if (!folderSnapshot.exists || folder?.organizationId !== organizationId || folder?.isDeleted) return false;
       destinationAllowed = ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, undefined, folderId)) || '');
     } else {
       destinationAllowed = await sharingService.hasOrganizationRootPermission(userId, organizationId, 'EDIT');
@@ -109,7 +113,7 @@ async function startServer() {
       res.status(400).json({ error: 'Upload session metadata is invalid.' });
       return;
     }
-    if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
+    if (session.status !== 'completed' && session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
       res.status(409).json({ error: 'Upload session has expired.' });
       return;
     }
@@ -386,14 +390,14 @@ async function startServer() {
         if (!folder || folder.isDeleted) return res.status(404).json({ error: 'Folder not found.' });
         actualOrgId = folder.organizationId;
         const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
-          && candidate.folderId === folderId && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+          && candidate.folderId === folderId && normalizeFilename(candidate.name) === normalizeFilename(fileName) && !candidate.isDeleted);
         const targetAllowed = await authorizeUploadTarget(actorUserId, actualOrgId, folderId, existing?.id);
         if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       } else {
         actualOrgId = orgId;
         if (typeof actualOrgId !== 'string' || !db.organizations.has(actualOrgId)) throw new UploadError('NOT_FOUND', 'Organization not found.');
         const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
-          && candidate.folderId === null && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+          && candidate.folderId === null && normalizeFilename(candidate.name) === normalizeFilename(fileName) && !candidate.isDeleted);
         const targetAllowed = await authorizeUploadTarget(actorUserId, actualOrgId, null, existing?.id);
         if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       }
@@ -403,7 +407,7 @@ async function startServer() {
       const sessionId = randomUUID();
       const createdAt = new Date().toISOString();
       const target = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
-        && candidate.folderId === (folderId || null) && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+        && candidate.folderId === (folderId || null) && normalizeFilename(candidate.name) === normalizeFilename(fileName) && !candidate.isDeleted);
       await uploadSessions.doc(sessionId).create({ sessionId, ownerUid: req.authenticatedUser!.uid, organizationId: actualOrgId,
         folderId: folderId || null, s3UploadId: initData.uploadId, storageKey: s3Key, status: 'active', expectedSize: size,
         targetFileId: target?.id || null, baseVersionNumber: target?.currentVersionNumber ?? null,
@@ -566,7 +570,12 @@ async function startServer() {
     let claimedSessionId: string | undefined;
     let completionClaimId: string | undefined;
     try {
-      const resolved = await resolveUpload(req, res, ['active', 'recovery_required']); if (!resolved) return;
+      const resolved = await resolveUpload(req, res, ['active', 'recovery_required', 'completed'], false); if (!resolved) return;
+      if (resolved.session.status === 'completed' && resolved.session.resultFileId) {
+        const saved = await adminFirestore.collection('files').doc(resolved.session.resultFileId).get();
+        if (!saved.exists) throw new UploadError('UNAVAILABLE', 'Completed upload metadata is unavailable.');
+        return res.status(201).json({ status: 'completed', file: saved.data() });
+      }
       if (req.body.key !== resolved.session.storageKey || req.body.uploadId !== resolved.session.s3UploadId) return res.status(400).json({ error: 'Upload identifiers do not match session.' });
       const fileName = req.body.fileName;
       const expectedSize = req.body.size;
@@ -614,6 +623,7 @@ async function startServer() {
 
       const file = await fileService.completeFileUpload(actorUserId, {
         reservationId: resolved.sessionId,
+        completionClaimId,
         uploadId: resolved.session.s3UploadId,
         s3Key: resolved.session.storageKey,
         fileName,

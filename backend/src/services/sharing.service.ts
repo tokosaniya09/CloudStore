@@ -21,6 +21,9 @@ export class RootPermissionError extends Error {
 export class SharingService {
   /** Resolve the strongest applicable grant at the target's nearest scope. */
   public async getEffectivePermission(userId: string, fileId?: string, folderId?: string): Promise<PermissionLevel | null> {
+    // Permission revocation must take effect across backend instances, not only in
+    // the process-local cache. A read failure intentionally propagates (fail closed).
+    await db.refreshFilePermissions();
     const file = fileId ? db.files.get(fileId) : undefined;
     const targetFolderId = folderId ?? file?.folderId ?? undefined;
     const targetFolder = targetFolderId ? db.folders.get(targetFolderId) : undefined;

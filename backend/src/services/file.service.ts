@@ -58,7 +58,7 @@ export class FileService {
       await db.reserveUploadQuota(req.orgId, req.reservationId, reservationBytes);
       const finalized = await db.commitUploadedFile(req.orgId, req.reservationId, {
         ownerId: userId, fileName: req.fileName, extension: req.extension,
-        mimeType: req.mimeType, actualSize, s3Key: req.s3Key,
+        mimeType: req.mimeType, actualSize, s3Key: req.s3Key, completionClaimId: req.completionClaimId,
       });
 
       db.redisCache.delete(`file:${finalized.file.id}`);
