@@ -15,6 +15,18 @@ import { signOut } from 'firebase/auth';
 
 const BASE_URL = '/api/v1';
 
+/** Maps the shared upload API's HTTP contract to actionable UI messages. */
+export async function getUploadErrorMessage(response: Response, fallback: string): Promise<string> {
+  const data = await response.json().catch(() => ({})) as { error?: string };
+  if (response.status === 401) return 'Your session expired. Sign in again to continue.';
+  if (response.status === 403) return 'Your permission to upload or edit this resource has been revoked.';
+  if (response.status === 404) return 'The upload destination or session no longer exists.';
+  if (response.status === 409) return data.error || 'The upload session expired or the file changed. Start the upload again.';
+  if (response.status === 413) return 'This upload exceeds the organization storage quota.';
+  if (response.status === 503) return 'Storage is temporarily unavailable. Retry the upload.';
+  return data.error || fallback;
+}
+
 export class ApiClient {
   private provisioningRequests = new Map<string, Promise<{ user: User; organization: Organization; membership: OrganizationMember }>>();
   private async request<T>(path: string, options: RequestInit = {}): Promise<T> {

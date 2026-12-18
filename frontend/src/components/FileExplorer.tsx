@@ -30,7 +30,7 @@ import {
   GripVertical,
 } from 'lucide-react';
 import { FileItem, Folder } from '../types/index.ts';
-import { apiClient } from '../api/client.ts';
+import { apiClient, getUploadErrorMessage } from '../api/client.ts';
 
 interface FileExplorerProps {
   files: FileItem[];
@@ -191,12 +191,12 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName: fileToUpload.name, contentType: fileToUpload.type || 'application/octet-stream', size: fileToUpload.size, folderId: activeFolderId, orgId: activeOrgId }),
       });
-      if (!initRes.ok) throw new Error((await initRes.json().catch(() => ({}))).error || `Upload initialization failed (${initRes.status})`);
+      if (!initRes.ok) throw new Error(await getUploadErrorMessage(initRes, 'Upload initialization failed.'));
       const initData = await initRes.json();
       sessionId = initData.sessionId;
       const key = initData.s3Key || initData.key;
       const chunkSize = 8 * 1024 * 1024;
-      const totalParts = Math.max(1, Math.ceil(fileToUpload.size / chunkSize));
+      const totalParts = Math.ceil(fileToUpload.size / chunkSize);
       if (totalParts > 10_000) throw new Error('File is too large for multipart upload.');
       const parts: Array<{ PartNumber: number; ETag: string }> = [];
       for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
@@ -204,7 +204,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId, uploadId: initData.uploadId, key, partNumber }),
         });
-        if (!presignRes.ok) throw new Error(`Upload authorization failed (${presignRes.status})`);
+        if (!presignRes.ok) throw new Error(await getUploadErrorMessage(presignRes, 'Upload authorization failed.'));
         const { url: signedUrl } = await presignRes.json();
         const url = signedUrl.startsWith('http://') || signedUrl.startsWith('https://')
           ? signedUrl : `${signedUrl}&sessionId=${encodeURIComponent(sessionId)}`;
@@ -222,7 +222,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ uploadId: initData.uploadId, sessionId, key, fileName: fileToUpload.name, size: fileToUpload.size, mimeType: fileToUpload.type || 'application/octet-stream', extension: fileToUpload.name.split('.').pop() || 'dat', parts }),
       });
-      if (!completeRes.ok) throw new Error((await completeRes.json().catch(() => ({}))).error || `Failed to finalize upload (${completeRes.status})`);
+      if (!completeRes.ok) throw new Error(await getUploadErrorMessage(completeRes, 'Failed to finalize upload.'));
       if (fileInputRef.current) fileInputRef.current.value = '';
       onRefresh();
     } catch (err: any) {

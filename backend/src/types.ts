@@ -104,11 +104,34 @@ export interface UploadSession {
   folderId: string | null;
   s3UploadId: string;
   storageKey: string;
-  status: 'active' | 'completing' | 'completed' | 'aborting' | 'aborted' | 'failed' | 'expired';
+  /**
+   * Upload lifecycle: active -> completing -> completed; uncertain completion may
+   * move completing -> recovery_required -> completing; completing holds a renewable
+   * lease so cleanup can claim only an expired completion. active/recovery_required may move to aborting ->
+   * aborted/expired. Permanent failures become failed.
+   */
+  status: 'active' | 'completing' | 'recovery_required' | 'completed' | 'aborting' | 'aborted' | 'failed' | 'expired';
   createdAt: string;
   updatedAt?: string;
   expiresAt?: string;
   failureMessage?: string;
+  objectCompleted?: boolean;
+  actualObjectSize?: number;
+  targetFileId?: string | null;
+  baseVersionNumber?: number | null;
+  baseFileSize?: number | null;
+  completionMetadata?: { fileName: string; extension: string; mimeType: string; expectedSize: number };
+  expectedSize?: number;
+  abortStartedAt?: string;
+  completionStartedAt?: string;
+  completionClaimId?: string;
+  completionLeaseExpiresAt?: string;
+  cleanupStartedAt?: string;
+  cleanupOutcome?: string;
+  cleanupCompletedAt?: string;
+  cleanupFailureAt?: string;
+  resultFileId?: string;
+  resultVersionId?: string;
 }
 
 export interface PublicShare {
@@ -166,6 +189,8 @@ export interface FileUploadCompleteRequest {
   folderId: string | null;
   orgId: string;
   parts?: { PartNumber: number; ETag: string }[];
+  objectAlreadyCompleted?: boolean;
+  baseFileSize?: number | null;
 }
 
 export interface ChunkPresignRequest {

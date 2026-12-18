@@ -1,5 +1,6 @@
 import { db } from '../db.js';
-import { FilePermission, OrganizationRootPermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
+import { AuditLog, FilePermission, OrganizationRootPermission, PublicShare, PermissionLevel, GranteeType } from '../types.js';
+import { UploadError } from './upload-errors.ts';
 import { kafkaService } from './kafka.service.ts';
 import { orgService } from './org.service.ts';
 
@@ -11,7 +12,7 @@ export class GrantPermissionError extends Error {
 }
 
 export class RootPermissionError extends Error {
-  constructor(public readonly code: 'INVALID_INPUT' | 'NOT_FOUND' | 'DUPLICATE', message: string) {
+  constructor(public readonly code: 'INVALID_INPUT' | 'NOT_FOUND' | 'DUPLICATE' | 'FORBIDDEN', message: string) {
     super(message);
     this.name = 'RootPermissionError';
   }
@@ -84,9 +85,10 @@ export class SharingService {
 
   public async grantOrganizationRootPermission(
     organizationId: string, granteeType: GranteeType, granteeId: string,
-    permissionLevel: PermissionLevel, grantedById: string,
+    permissionLevel: PermissionLevel, grantedById: string, audit?: AuditLog,
   ): Promise<OrganizationRootPermission> {
-    if (!organizationId || !db.organizations.has(organizationId) || typeof granteeId !== 'string' || !granteeId.trim()
+    if (typeof organizationId !== 'string' || !organizationId.trim() || organizationId.includes('/')
+      || !db.organizations.has(organizationId) || typeof granteeId !== 'string' || !granteeId.trim() || granteeId.includes('/')
       || !['USER', 'ORGANIZATION'].includes(granteeType)
       || !['VIEW', 'EDIT', 'OWNER'].includes(permissionLevel)
       || (granteeType === 'ORGANIZATION' && granteeId !== organizationId)) {
@@ -96,7 +98,14 @@ export class SharingService {
     const existing = permissions.find((permission) => permission.granteeType === granteeType && permission.granteeId === granteeId);
     if (existing) {
       const updated = { ...existing, permissionLevel, grantedById };
-      await db.saveOrganizationRootPermission(updated);
+      if (audit) {
+        try { await db.saveOrganizationRootPermissionWithAudit(updated, audit); }
+        catch (error) {
+          if (error instanceof UploadError) throw new RootPermissionError(error.code === 'FORBIDDEN' ? 'FORBIDDEN' : 'NOT_FOUND', error.message);
+          throw error;
+        }
+      }
+      else await db.saveOrganizationRootPermission(updated);
       return updated;
     }
     const permission: OrganizationRootPermission = {
@@ -104,16 +113,35 @@ export class SharingService {
       organizationId, granteeType, granteeId, permissionLevel, grantedById,
       createdAt: new Date().toISOString(),
     };
-    await db.saveOrganizationRootPermission(permission);
+    if (audit) {
+      try { await db.saveOrganizationRootPermissionWithAudit(permission, audit); }
+      catch (error) {
+        if (error instanceof UploadError) throw new RootPermissionError(error.code === 'FORBIDDEN' ? 'FORBIDDEN' : 'NOT_FOUND', error.message);
+        throw error;
+      }
+    }
+    else await db.saveOrganizationRootPermission(permission);
     return permission;
   }
 
-  public async revokeOrganizationRootPermission(organizationId: string, permissionId: string): Promise<void> {
+  public async revokeOrganizationRootPermission(organizationId: string, permissionId: string, audit?: AuditLog): Promise<void> {
+    if (typeof organizationId !== 'string' || !organizationId.trim() || organizationId.includes('/')
+      || typeof permissionId !== 'string' || !permissionId.trim() || permissionId.includes('/')) {
+      throw new RootPermissionError('INVALID_INPUT', 'Invalid root permission identifier');
+    }
     const permissions = await db.getOrganizationRootPermissions(organizationId);
     if (!permissions.some((permission) => permission.id === permissionId)) {
       throw new RootPermissionError('NOT_FOUND', 'Root permission not found');
     }
-    await db.deleteOrganizationRootPermission(permissionId);
+    if (audit) {
+      let deleted: boolean;
+      try { deleted = await db.deleteOrganizationRootPermissionWithAudit(organizationId, permissionId, audit); }
+      catch (error) {
+        if (error instanceof UploadError) throw new RootPermissionError(error.code === 'FORBIDDEN' ? 'FORBIDDEN' : 'NOT_FOUND', error.message);
+        throw error;
+      }
+      if (!deleted) throw new RootPermissionError('NOT_FOUND', 'Root permission not found');
+    } else await db.deleteOrganizationRootPermission(permissionId);
   }
 
   public async listOrganizationRootPermissions(organizationId: string): Promise<OrganizationRootPermission[]> {

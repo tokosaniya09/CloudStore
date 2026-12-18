@@ -4,14 +4,17 @@ import crypto from 'crypto';
 import {
   S3Client,
   GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
   CompleteMultipartUploadCommand,
+  PutObjectCommand,
   CompletedPart,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { ChunkPresignRequest } from '../types.js';
+import { UploadError } from './upload-errors.ts';
 
 const STORAGE_DIR = path.join(process.cwd(), '.storage_uploads');
 
@@ -61,6 +64,12 @@ class LocalStorageManager {
     return undefined;
   }
 
+  public removeFileBuffer(key: string): void {
+    this.fileBuffers.delete(key);
+    try { fs.rmSync(this.getDiskPath(key), { force: true }); }
+    catch (error) { console.warn('Failed to remove local upload object:', error); }
+  }
+
   public saveChunk(uploadId: string, partNumber: number, buffer: Buffer) {
     if (!this.multipartChunks.has(uploadId)) {
       this.multipartChunks.set(uploadId, new Map());
@@ -68,15 +77,14 @@ class LocalStorageManager {
     this.multipartChunks.get(uploadId)!.set(partNumber, buffer);
   }
 
+  public removeMultipartChunks(uploadId: string): void { this.multipartChunks.delete(uploadId); }
+
   public assembleChunks(uploadId: string, key: string): Buffer {
     const partsMap = this.multipartChunks.get(uploadId);
     if (!partsMap || partsMap.size === 0) {
       const existing = this.getFileBuffer(key);
       if (existing) return existing;
-
-      const fallback = Buffer.from('CloudStore Enterprise File Content');
-      this.saveFileBuffer(key, fallback);
-      return fallback;
+      throw new UploadError('CONFLICT', 'No uploaded multipart data was found.');
     }
 
     const sortedPartNumbers = Array.from(partsMap.keys()).sort((a, b) => a - b);
@@ -222,6 +230,8 @@ export class S3StorageService {
         throw error;
       }
     }
+    localStorageManager.removeMultipartChunks(uploadId);
+    if (!this.isUsingAwsS3()) localStorageManager.removeFileBuffer(s3Key);
   }
 
   // Presign Multipart Chunk
@@ -277,6 +287,38 @@ export class S3StorageService {
     return true;
   }
 
+  /** Store a legitimate empty file without asking S3 to complete a zero-part MPU. */
+  public async completeEmptyUpload(s3Key: string, uploadId: string): Promise<boolean> {
+    // An empty object is a normal PutObject. Retire the unused multipart session first;
+    // if the put response is lost, the caller can safely recover by checking object metadata.
+    await this.abortMultipartUpload(s3Key, uploadId);
+    if (this.isUsingAwsS3() && this.s3Client) {
+      await this.s3Client.send(new PutObjectCommand({ Bucket: this.bucketName, Key: s3Key, Body: Buffer.alloc(0) }));
+    } else {
+      localStorageManager.saveFileBuffer(s3Key, Buffer.alloc(0));
+    }
+    return true;
+  }
+
+  public async getObjectMetadata(s3Key: string): Promise<{ contentLength: number }> {
+    if (this.isUsingAwsS3() && this.s3Client) {
+      let result;
+      try { result = await this.s3Client.send(new HeadObjectCommand({ Bucket: this.bucketName, Key: s3Key })); }
+      catch (error) {
+        const details = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+        if (details.name === 'NotFound' || details.name === 'NoSuchKey' || details.$metadata?.httpStatusCode === 404) {
+          throw new UploadError('CONFLICT', 'Completed upload object was not found.');
+        }
+        throw error;
+      }
+      if (!Number.isSafeInteger(result.ContentLength) || result.ContentLength! < 0) throw new Error('S3 object size metadata is missing or invalid.');
+      return { contentLength: result.ContentLength! };
+    }
+    const buffer = localStorageManager.getFileBuffer(s3Key);
+    if (!buffer) throw new UploadError('CONFLICT', 'Completed upload object was not found.');
+    return { contentLength: buffer.byteLength };
+  }
+
   // Delete Object from Storage
   public async deleteObject(s3Key: string): Promise<boolean> {
     if (this.isUsingAwsS3() && this.s3Client) {
@@ -287,6 +329,7 @@ export class S3StorageService {
       await this.s3Client.send(command);
       return true;
     }
+    localStorageManager.removeFileBuffer(s3Key);
     return true;
   }
 }

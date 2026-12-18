@@ -1,118 +1,97 @@
 import { db } from '../db.js';
 import { FileItem, FileVersion, FileUploadCompleteRequest } from '../types.js';
-import { s3StorageService, localStorageManager } from './s3.service.ts';
+import { s3StorageService } from './s3.service.ts';
 import { kafkaService } from './kafka.service.ts';
+import { UploadError } from './upload-errors.ts';
 
 export class FileService {
-  /**
-   * Complete direct S3 upload & create file / new version record in atomic transaction
-   */
+  /** Complete the object first, then atomically finalize its Firestore metadata. */
   public async completeFileUpload(userId: string, req: FileUploadCompleteRequest): Promise<FileItem> {
-    const currentOrg = db.organizations.get(req.orgId);
-    if (!currentOrg) {
-      throw new Error('Organization not found');
-    }
-    if (!Number.isSafeInteger(req.sizeBytes) || req.sizeBytes < 0 || !req.fileName.trim()
+    if (!Number.isSafeInteger(req.sizeBytes) || req.sizeBytes < 0
+      || (req.baseFileSize !== undefined && req.baseFileSize !== null && (!Number.isSafeInteger(req.baseFileSize) || req.baseFileSize < 0))
+      || !req.fileName.trim()
       || !req.mimeType || !req.extension || !req.s3Key.startsWith(`orgs/${req.orgId}/folders/${req.folderId || 'root'}/`)) {
-      throw new Error('Upload metadata is invalid.');
+      throw new UploadError('INVALID', 'Upload metadata is invalid.');
     }
 
-    // Find existing file in same folder with same name
-    const existingFile = Array.from(db.files.values()).find(
-      (f) => f.organizationId === req.orgId && f.folderId === req.folderId && f.name.toLowerCase() === req.fileName.toLowerCase() && !f.isDeleted
-    );
-    let file = existingFile ? { ...existingFile } : undefined;
-
-    const now = new Date().toISOString();
-    let isNewFile = false;
-
-    const quotaReservation = existingFile ? Math.max(0, req.sizeBytes - existingFile.sizeBytes) : req.sizeBytes;
-    await db.reserveUploadQuota(req.orgId, req.reservationId, quotaReservation);
-    let objectCompleted = false;
-    let metadataCommitted = false;
+    let objectCompleted = req.objectAlreadyCompleted === true;
+    let leaseHeartbeat: NodeJS.Timeout | undefined;
     try {
-      if (req.uploadId) {
-        if (req.parts && req.parts.length > 0) await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts);
-        else localStorageManager.assembleChunks(req.uploadId, req.s3Key);
+      await db.renewUploadCompletionLease(req.reservationId);
+      leaseHeartbeat = setInterval(() => {
+        db.renewUploadCompletionLease(req.reservationId).catch((error) =>
+          console.error(`Could not renew completion lease for ${req.reservationId}:`, error));
+      }, 5 * 60 * 1000);
+      leaseHeartbeat.unref();
+      if (!objectCompleted && req.uploadId) {
+        try {
+          const completed = req.sizeBytes === 0 && (req.parts || []).length === 0
+            ? await s3StorageService.completeEmptyUpload(req.s3Key, req.uploadId)
+            : await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts || []);
+          if (!completed) throw new UploadError('UNAVAILABLE', 'Storage did not confirm multipart completion.');
+          objectCompleted = true;
+        } catch (completeError) {
+          // S3 may have accepted CompleteMultipartUpload while the response was lost.
+          // The generated key is unique to this session, so a successful HEAD is safe
+          // evidence to continue with metadata finalization.
+          try {
+            await s3StorageService.getObjectMetadata(req.s3Key);
+            objectCompleted = true;
+          } catch {
+            throw completeError;
+          }
+        }
+      } else if (!objectCompleted && !req.uploadId) {
+        throw new UploadError('INVALID', 'Upload session is invalid.');
       }
-      objectCompleted = true;
 
-    if (!file) {
-      isNewFile = true;
-      const fileId = 'file-' + Math.random().toString(36).substring(2, 9);
-      file = {
-        id: fileId,
-        name: req.fileName,
-        extension: req.extension || req.fileName.split('.').pop() || '',
-        mimeType: req.mimeType,
-        sizeBytes: req.sizeBytes,
-        folderId: req.folderId,
-        organizationId: req.orgId,
-        ownerId: userId,
-        currentVersionNumber: 1,
-        s3StorageKey: req.s3Key,
-        tags: [req.extension.toLowerCase(), 'uploaded'],
-        isDeleted: false,
-        deletedAt: null,
-        createdAt: now,
-        updatedAt: now,
-      };
-    } else {
-      // File exists - create NEW VERSION!
-      const previousSizeBytes = file.sizeBytes;
-      file.currentVersionNumber += 1;
-      file.sizeBytes = req.sizeBytes;
-      file.s3StorageKey = req.s3Key;
-      file.updatedAt = now;
+      // If multipart completion succeeded but the response was lost, recovery retries
+      // reach this point after the handler marks the session recoverable. A missing
+      // object remains an infrastructure error and is not treated as a successful file.
+      const metadata = await s3StorageService.getObjectMetadata(req.s3Key);
+      const actualSize = metadata.contentLength;
+      if (!Number.isSafeInteger(actualSize) || actualSize < 0) throw new UploadError('UNAVAILABLE', 'Completed object size could not be verified.');
+      await db.markUploadObjectCompleted(req.reservationId, actualSize);
+      if (actualSize !== req.sizeBytes) throw new UploadError('INVALID', 'Uploaded object size does not match the declared size.');
+      await db.renewUploadCompletionLease(req.reservationId);
+      const reservationBytes = Math.max(0, actualSize - (req.baseFileSize || 0));
+      await db.reserveUploadQuota(req.orgId, req.reservationId, reservationBytes);
+      const finalized = await db.commitUploadedFile(req.orgId, req.reservationId, {
+        ownerId: userId, fileName: req.fileName, extension: req.extension,
+        mimeType: req.mimeType, actualSize, s3Key: req.s3Key,
+      });
 
-    }
-
-    // Save FileVersion record
-    const version: FileVersion = {
-      id: 'ver-' + Math.random().toString(36).substring(2, 9),
-      fileId: file.id,
-      versionNumber: file.currentVersionNumber,
-      s3StorageKey: req.s3Key,
-      sizeBytes: req.sizeBytes,
-      uploadedById: userId,
-      createdAt: now,
-    };
-    const storageDelta = isNewFile ? req.sizeBytes : req.sizeBytes - existingFile!.sizeBytes;
-    await db.commitUploadedFile(req.orgId, req.reservationId, file, version, storageDelta);
-    metadataCommitted = true;
-
-    // Invalidate Redis cache
-    db.redisCache.delete(`file:${file.id}`);
-
-    // Emit Kafka event
-    kafkaService.publish('file-events-topic', file.id, {
-      eventType: 'FileUploaded',
-      fileId: file.id,
-      userId,
-      details: {
-        fileName: file.name,
-        version: file.currentVersionNumber,
-        sizeBytes: req.sizeBytes,
-        orgId: req.orgId,
-      },
-    });
-
-    return file;
+      db.redisCache.delete(`file:${finalized.file.id}`);
+      kafkaService.publish('file-events-topic', finalized.file.id, {
+        eventType: 'FileUploaded', fileId: finalized.file.id, userId,
+        details: { fileName: finalized.file.name, version: finalized.file.currentVersionNumber, sizeBytes: actualSize, orgId: req.orgId },
+      });
+      return finalized.file;
     } catch (error) {
-      if (metadataCommitted) {
-        console.error('Upload metadata committed, but post-commit processing failed:', error);
-        return file!;
+      const permanent = error instanceof UploadError && ['INVALID', 'NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'QUOTA'].includes(error.code);
+      if (objectCompleted && permanent) {
+        try {
+          await s3StorageService.deleteObject(req.s3Key);
+          await db.failUploadAndReleaseQuota(req.orgId, req.reservationId,
+            error instanceof Error ? error.message : 'Upload finalization failed.');
+        } catch (cleanupError) {
+          console.error(`Upload compensation failed for session ${req.reservationId}:`, cleanupError);
+          throw new UploadError('UNAVAILABLE', 'Upload finalization requires recovery.');
+        }
       }
-      try {
-        await db.releaseUploadQuota(req.orgId, req.reservationId);
-      } catch (releaseError) {
-        console.error('Failed to release upload quota reservation:', releaseError);
-      }
-      if (objectCompleted) {
-        try { await s3StorageService.deleteObject(req.s3Key); }
-        catch (cleanupError) { console.error('Failed to clean up completed upload object:', cleanupError); }
+      // Infrastructure errors retain the object/session for a safe metadata retry.
+      if (objectCompleted && !permanent) {
+        try {
+          await db.setUploadSessionState(req.reservationId, 'recovery_required', {
+            objectCompleted: true, failureMessage: 'Metadata finalization requires retry.',
+          });
+        } catch (stateError) {
+          console.error(`Could not persist upload recovery state for ${req.reservationId}:`, stateError);
+        }
       }
       throw error;
+    } finally {
+      if (leaseHeartbeat) clearInterval(leaseHeartbeat);
     }
   }
 

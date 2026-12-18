@@ -22,7 +22,9 @@ import {
   PublicShare,
   AuditLog,
   NotificationItem,
+  UploadSession,
 } from './types.js';
+import { UploadError } from './services/upload-errors.js';
 import { adminFirestore } from './lib/firebase-admin.ts';
 import type { UserRecord } from 'firebase-admin/auth';
 
@@ -39,7 +41,7 @@ export const firestoreDb = initializeFirestore(
 );
 
 // In-Memory Normalized PostgreSQL Tables backed by Firebase Firestore persistence
-class DatabaseStore {
+export class DatabaseStore {
   public users: Map<string, User> = new Map();
   public organizations: Map<string, Organization> = new Map();
   public organizationMembers: OrganizationMember[] = [];
@@ -213,6 +215,42 @@ class DatabaseStore {
     this.organizationRootPermissions = this.organizationRootPermissions.filter((permission) => permission.id !== permissionId);
   }
 
+  public async saveOrganizationRootPermissionWithAudit(permission: OrganizationRootPermission, audit: AuditLog): Promise<void> {
+    const permissionRef = adminFirestore.collection('organizationRootPermissions').doc(permission.id);
+    const organizationRef = adminFirestore.collection('organizations').doc(permission.organizationId);
+    const auditRef = adminFirestore.collection('auditLogs').doc(audit.id);
+    const action = await adminFirestore.runTransaction(async (transaction) => {
+      const [organization, existing] = await Promise.all([transaction.get(organizationRef), transaction.get(permissionRef)]);
+      if (!organization.exists) throw new UploadError('NOT_FOUND', 'Organization not found.');
+      if (organization.data()?.ownerId !== permission.grantedById) throw new UploadError('FORBIDDEN', 'Only the current organization owner can manage root permissions.');
+      transaction.set(permissionRef, permission);
+      transaction.create(auditRef, { ...audit, action: existing.exists ? 'ROOT_PERMISSION_UPDATED' : 'ROOT_PERMISSION_GRANTED' });
+      return existing.exists ? 'ROOT_PERMISSION_UPDATED' : 'ROOT_PERMISSION_GRANTED';
+    });
+    this.organizationRootPermissions = this.organizationRootPermissions.filter((entry) => entry.id !== permission.id);
+    this.organizationRootPermissions.push(permission);
+    this.auditLogs.unshift({ ...audit, action });
+  }
+
+  public async deleteOrganizationRootPermissionWithAudit(organizationId: string, permissionId: string, audit: AuditLog): Promise<boolean> {
+    const permissionRef = adminFirestore.collection('organizationRootPermissions').doc(permissionId);
+    const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
+    const auditRef = adminFirestore.collection('auditLogs').doc(audit.id);
+    const deleted = await adminFirestore.runTransaction(async (transaction) => {
+      const [organization, permission] = await Promise.all([transaction.get(organizationRef), transaction.get(permissionRef)]);
+      if (!organization.exists) throw new UploadError('NOT_FOUND', 'Organization not found.');
+      if (organization.data()?.ownerId !== audit.actorId) throw new UploadError('FORBIDDEN', 'Only the current organization owner can manage root permissions.');
+      if (!permission.exists || permission.data()?.organizationId !== organizationId) return false;
+      transaction.delete(permissionRef);
+      transaction.create(auditRef, audit);
+      return true;
+    });
+    if (!deleted) return false;
+    this.organizationRootPermissions = this.organizationRootPermissions.filter((entry) => entry.id !== permissionId);
+    this.auditLogs.unshift(audit);
+    return true;
+  }
+
   public async provisionFirebaseUser(firebaseUser: UserRecord): Promise<{
     created: boolean;
     user: User;
@@ -303,17 +341,46 @@ class DatabaseStore {
   }
 
   public async reserveUploadQuota(organizationId: string, reservationId: string, reservedBytes: number): Promise<void> {
+    if (!Number.isSafeInteger(reservedBytes) || reservedBytes < 0) throw new UploadError('INVALID', 'Upload size is invalid.');
     const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(reservationId);
     const updatedReserved = await adminFirestore.runTransaction(async (transaction) => {
-      const [organizationSnapshot, reservationSnapshot] = await Promise.all([
-        transaction.get(organizationRef), transaction.get(reservationRef),
+      const [organizationSnapshot, reservationSnapshot, sessionSnapshot] = await Promise.all([
+        transaction.get(organizationRef), transaction.get(reservationRef), transaction.get(sessionRef),
       ]);
-      if (!organizationSnapshot.exists || reservationSnapshot.exists) throw new Error('Upload reservation is invalid.');
+      if (!organizationSnapshot.exists) throw new UploadError('NOT_FOUND', 'Organization not found.');
+      if (!sessionSnapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
+      const session = sessionSnapshot.data() as UploadSession;
+      if (session.sessionId !== reservationId || session.organizationId !== organizationId
+        || !['completing', 'recovery_required'].includes(session.status)
+        || session.objectCompleted !== true || !Number.isSafeInteger(session.actualObjectSize) || session.actualObjectSize! < 0
+        || (session.baseFileSize !== undefined && session.baseFileSize !== null
+          && (!Number.isSafeInteger(session.baseFileSize) || session.baseFileSize < 0))) {
+        throw new UploadError('CONFLICT', 'Upload session cannot reserve quota in its current state.');
+      }
+      const expectedReservation = Math.max(0, session.actualObjectSize! - (session.baseFileSize || 0));
+      if (reservedBytes !== expectedReservation) throw new UploadError('CONFLICT', 'Upload reservation does not match the verified object size.');
       const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
       const currentlyReserved = organization.uploadReservedBytes || 0;
+      if (!Number.isSafeInteger(organization.storageUsedBytes) || organization.storageUsedBytes < 0
+        || !Number.isSafeInteger(organization.storageQuotaBytes) || organization.storageQuotaBytes < 0
+        || !Number.isSafeInteger(currentlyReserved) || currentlyReserved < 0) {
+        throw new UploadError('CONFLICT', 'Organization storage metadata is invalid.');
+      }
+      if (reservationSnapshot.exists) {
+        const existing = reservationSnapshot.data() as { organizationId: string; reservedBytes: number };
+        if (existing.organizationId !== organizationId) throw new UploadError('CONFLICT', 'Upload reservation is invalid.');
+        if (!Number.isSafeInteger(existing.reservedBytes) || existing.reservedBytes < 0) throw new UploadError('CONFLICT', 'Upload reservation is invalid.');
+        if (existing.reservedBytes === reservedBytes) return currentlyReserved;
+        const adjusted = Math.max(0, currentlyReserved - existing.reservedBytes) + reservedBytes;
+        if (organization.storageUsedBytes + adjusted > organization.storageQuotaBytes) throw new UploadError('QUOTA', 'Organization storage quota exceeded.');
+        transaction.update(organizationRef, { uploadReservedBytes: adjusted });
+        transaction.update(reservationRef, { reservedBytes });
+        return adjusted;
+      }
       if (organization.storageUsedBytes + currentlyReserved + reservedBytes > organization.storageQuotaBytes) {
-        throw new Error('Organization storage quota exceeded.');
+        throw new UploadError('QUOTA', 'Organization storage quota exceeded.');
       }
       transaction.update(organizationRef, { uploadReservedBytes: currentlyReserved + reservedBytes });
       transaction.create(reservationRef, { organizationId, reservedBytes, createdAt: new Date().toISOString() });
@@ -323,37 +390,168 @@ class DatabaseStore {
     if (cached) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });
   }
 
-  public async commitUploadedFile(orgId: string, reservationId: string, file: FileItem, version: FileVersion, storageDeltaBytes: number): Promise<Organization> {
+  public async commitUploadedFile(
+    orgId: string,
+    reservationId: string,
+    input: { ownerId: string; fileName: string; extension: string; mimeType: string; actualSize: number; s3Key: string },
+  ): Promise<{ organization: Organization; file: FileItem; version: FileVersion }> {
     const organizationRef = adminFirestore.collection('organizations').doc(orgId);
     const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(reservationId);
     const sessionRef = adminFirestore.collection('uploadSessions').doc(reservationId);
-    const fileRef = adminFirestore.collection('files').doc(file.id);
-    const versionRef = adminFirestore.collection('fileVersions').doc(version.id);
-    const organization = await adminFirestore.runTransaction(async (transaction) => {
+    const result = await adminFirestore.runTransaction(async (transaction) => {
       const [orgSnapshot, reservationSnapshot, sessionSnapshot] = await Promise.all([
         transaction.get(organizationRef), transaction.get(reservationRef), transaction.get(sessionRef),
       ]);
-      if (!orgSnapshot.exists || !reservationSnapshot.exists || !sessionSnapshot.exists
-        || sessionSnapshot.data()?.status !== 'completing') throw new Error('Upload completion state is invalid.');
+      if (!orgSnapshot.exists || !sessionSnapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session or organization not found.');
+      const session = sessionSnapshot.data() as UploadSession;
+      if (session.status === 'completed' && session.resultFileId && session.resultVersionId) {
+        const fileRef = adminFirestore.collection('files').doc(session.resultFileId);
+        const versionRef = adminFirestore.collection('fileVersions').doc(session.resultVersionId);
+        const [fileSnapshot, versionSnapshot] = await Promise.all([transaction.get(fileRef), transaction.get(versionRef)]);
+        if (fileSnapshot.exists && versionSnapshot.exists) {
+          return {
+            organization: orgSnapshot.data() as Organization,
+            file: fileSnapshot.data() as FileItem,
+            version: versionSnapshot.data() as FileVersion,
+          };
+        }
+        throw new UploadError('UNAVAILABLE', 'Upload completion metadata is inconsistent and needs investigation.');
+      }
+      if (!reservationSnapshot.exists || !['completing', 'recovery_required'].includes(session.status)) {
+        throw new UploadError('CONFLICT', 'Upload completion state is invalid.');
+      }
+      if (!Number.isSafeInteger(input.actualSize) || input.actualSize < 0
+        || session.sessionId !== reservationId || session.organizationId !== orgId
+        || session.storageKey !== input.s3Key || session.ownerUid !== input.ownerId
+        || session.completionMetadata?.fileName !== input.fileName
+        || session.completionMetadata?.extension !== input.extension
+        || session.completionMetadata?.mimeType !== input.mimeType
+        || session.completionMetadata?.expectedSize !== input.actualSize
+        || session.objectCompleted !== true || session.actualObjectSize !== input.actualSize) {
+        throw new UploadError('CONFLICT', 'Completed object metadata is not verified.');
+      }
+      const filesQuery = adminFirestore.collection('files')
+        .where('organizationId', '==', orgId)
+        .where('folderId', '==', session.folderId || null);
+      const filesSnapshot = await transaction.get(filesQuery);
       const current = orgSnapshot.data() as Organization & { uploadReservedBytes?: number };
       const reservation = reservationSnapshot.data() as { reservedBytes: number };
+      const existingDoc = filesSnapshot.docs.find((document) => {
+        const candidate = document.data() as FileItem;
+        return !candidate.isDeleted && candidate.name.toLowerCase() === input.fileName.toLowerCase();
+      });
+      const existing = existingDoc?.data() as FileItem | undefined;
+      if (session.targetFileId) {
+        if (!existing || existing.id !== session.targetFileId || existing.currentVersionNumber !== session.baseVersionNumber) {
+          throw new UploadError('CONFLICT', 'File changed after upload began.');
+        }
+      } else if (existing) {
+        throw new UploadError('CONFLICT', 'A file with this name was created after upload began.');
+      }
+      if (session.targetFileId && existing && existing.sizeBytes !== session.baseFileSize) {
+        throw new UploadError('CONFLICT', 'File size changed after upload began.');
+      }
+      if (existing && (!Number.isSafeInteger(existing.currentVersionNumber) || existing.currentVersionNumber < 1
+        || !Number.isSafeInteger(existing.sizeBytes) || existing.sizeBytes < 0)) {
+        throw new UploadError('CONFLICT', 'Current file metadata is invalid.');
+      }
+      const versionNumber = existing ? existing.currentVersionNumber + 1 : 1;
+      const file: FileItem = existing ? {
+        ...existing, currentVersionNumber: versionNumber, sizeBytes: input.actualSize,
+        s3StorageKey: input.s3Key, updatedAt: new Date().toISOString(),
+      } : {
+        id: `file-${reservationId}`,
+        name: input.fileName, extension: input.extension, mimeType: input.mimeType,
+        sizeBytes: input.actualSize, folderId: session.folderId, organizationId: orgId,
+        ownerId: input.ownerId, currentVersionNumber: 1, s3StorageKey: input.s3Key,
+        tags: [input.extension.toLowerCase(), 'uploaded'], isDeleted: false, deletedAt: null,
+        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      };
+      const version: FileVersion = {
+        id: `ver-${reservationId}`, fileId: file.id, versionNumber,
+        s3StorageKey: input.s3Key, sizeBytes: input.actualSize, uploadedById: input.ownerId,
+        createdAt: new Date().toISOString(),
+      };
+      const fileRef = adminFirestore.collection('files').doc(file.id);
+      const versionRef = adminFirestore.collection('fileVersions').doc(version.id);
+      const storageDeltaBytes = existing ? input.actualSize - existing.sizeBytes : input.actualSize;
+      const nextStorageUsedBytes = current.storageUsedBytes + storageDeltaBytes;
+      if (!Number.isSafeInteger(storageDeltaBytes) || !Number.isSafeInteger(nextStorageUsedBytes) || nextStorageUsedBytes < 0) {
+        throw new UploadError('CONFLICT', 'Organization storage metadata is invalid.');
+      }
+      const currentReserved = current.uploadReservedBytes || 0;
+      if (!Number.isSafeInteger(current.storageUsedBytes) || current.storageUsedBytes < 0
+        || !Number.isSafeInteger(current.storageQuotaBytes) || current.storageQuotaBytes < 0
+        || !Number.isSafeInteger(currentReserved) || currentReserved < 0) {
+        throw new UploadError('CONFLICT', 'Organization storage metadata is invalid.');
+      }
+      const requiredReservation = Math.max(0, storageDeltaBytes);
+      if (reservation.reservedBytes < requiredReservation) throw new UploadError('CONFLICT', 'Upload quota reservation is insufficient.');
+      const remainingReservations = Math.max(0, currentReserved - reservation.reservedBytes);
+      if (nextStorageUsedBytes + remainingReservations > current.storageQuotaBytes) {
+        throw new UploadError('QUOTA', 'Organization storage quota exceeded.');
+      }
       const updated: Organization = {
         ...current,
-        storageUsedBytes: current.storageUsedBytes + storageDeltaBytes,
-        uploadReservedBytes: Math.max(0, (current.uploadReservedBytes || 0) - reservation.reservedBytes),
+        storageUsedBytes: nextStorageUsedBytes,
+        uploadReservedBytes: Math.max(0, currentReserved - reservation.reservedBytes),
         updatedAt: new Date().toISOString(),
       };
       transaction.set(organizationRef, updated);
-      transaction.set(fileRef, file);
+      if (existing) transaction.update(fileRef, file);
+      else transaction.create(fileRef, file);
       transaction.create(versionRef, version);
       transaction.delete(reservationRef);
-      transaction.update(sessionRef, { status: 'completed', completedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-      return updated;
+      transaction.update(sessionRef, { status: 'completed', resultFileId: file.id, resultVersionId: version.id, completedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      return { organization: updated, file, version };
     });
-    this.organizations.set(organization.id, organization);
-    this.files.set(file.id, file);
-    this.fileVersions.push(version);
-    return organization;
+    this.organizations.set(result.organization.id, result.organization);
+    this.files.set(result.file.id, result.file);
+    if (!this.fileVersions.some((version) => version.id === result.version.id)) this.fileVersions.push(result.version);
+    return result;
+  }
+
+  public async markUploadObjectCompleted(sessionId: string, actualObjectSize: number): Promise<void> {
+    if (!Number.isSafeInteger(actualObjectSize) || actualObjectSize < 0) throw new UploadError('INVALID', 'Completed object size is invalid.');
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(sessionRef);
+      if (!snapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
+      const session = snapshot.data() as UploadSession;
+      if (!['completing', 'recovery_required'].includes(session.status)) throw new UploadError('CONFLICT', 'Upload session cannot be finalized.');
+      transaction.update(sessionRef, { objectCompleted: true, actualObjectSize, status: 'completing', updatedAt: new Date().toISOString() });
+    });
+  }
+
+  public async renewUploadCompletionLease(sessionId: string): Promise<void> {
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(sessionRef);
+      if (!snapshot.exists || snapshot.data()?.status !== 'completing') throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
+      const now = Date.now();
+      transaction.update(sessionRef, {
+        completionLeaseExpiresAt: new Date(now + 60 * 60 * 1000).toISOString(), updatedAt: new Date(now).toISOString(),
+      });
+    });
+  }
+
+  public async setUploadSessionState(sessionId: string, status: UploadSession['status'], details: Record<string, unknown> = {}): Promise<void> {
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
+    const allowed: Record<UploadSession['status'], UploadSession['status'][]> = {
+      active: ['completing', 'aborting', 'failed', 'expired'],
+      completing: ['recovery_required', 'completed', 'failed'],
+      recovery_required: ['completing', 'aborting', 'failed', 'expired'],
+      completed: [], aborting: ['aborted', 'expired', 'failed'], aborted: ['expired'],
+      failed: ['aborting', 'expired'], expired: [],
+    };
+    await adminFirestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(sessionRef);
+      if (!snapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
+      const current = snapshot.data()?.status as UploadSession['status'];
+      if (current === status) return;
+      if (!allowed[current]?.includes(status)) throw new UploadError('CONFLICT', 'Upload session state transition is invalid.');
+      transaction.update(sessionRef, { status, ...details, updatedAt: new Date().toISOString() });
+    });
   }
 
   public async releaseUploadQuota(organizationId: string, reservationId: string): Promise<void> {
@@ -368,11 +566,43 @@ class DatabaseStore {
       if (organizationSnapshot.exists) {
         const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
         const reservation = reservationSnapshot.data() as { reservedBytes: number };
+        if (!Number.isSafeInteger(reservation.reservedBytes) || reservation.reservedBytes < 0) throw new UploadError('CONFLICT', 'Upload reservation is invalid.');
         updatedReserved = Math.max(0, (organization.uploadReservedBytes || 0) - reservation.reservedBytes);
         transaction.update(organizationRef, { uploadReservedBytes: updatedReserved });
       }
       transaction.delete(reservationRef);
       return updatedReserved;
+    });
+    const cached = this.organizations.get(organizationId);
+    if (cached && updatedReserved !== undefined) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });
+  }
+
+  /** Atomically make a compensated upload terminal and release its reservation. */
+  public async failUploadAndReleaseQuota(organizationId: string, sessionId: string, failureMessage: string): Promise<void> {
+    const organizationRef = adminFirestore.collection('organizations').doc(organizationId);
+    const reservationRef = adminFirestore.collection('uploadQuotaReservations').doc(sessionId);
+    const sessionRef = adminFirestore.collection('uploadSessions').doc(sessionId);
+    const updatedReserved = await adminFirestore.runTransaction(async (transaction) => {
+      const [organizationSnapshot, reservationSnapshot, sessionSnapshot] = await Promise.all([
+        transaction.get(organizationRef), transaction.get(reservationRef), transaction.get(sessionRef),
+      ]);
+      if (!sessionSnapshot.exists) throw new UploadError('NOT_FOUND', 'Upload session not found.');
+      const status = sessionSnapshot.data()?.status as UploadSession['status'];
+      if (!['completing', 'recovery_required', 'failed'].includes(status)) {
+        throw new UploadError('CONFLICT', 'Upload session cannot be failed from its current state.');
+      }
+      let remaining: number | undefined;
+      if (reservationSnapshot.exists) {
+        if (!organizationSnapshot.exists) throw new UploadError('NOT_FOUND', 'Organization not found.');
+        const organization = organizationSnapshot.data() as Organization & { uploadReservedBytes?: number };
+        const reservation = reservationSnapshot.data() as { reservedBytes: number };
+        if (!Number.isSafeInteger(reservation.reservedBytes) || reservation.reservedBytes < 0) throw new UploadError('CONFLICT', 'Upload reservation is invalid.');
+        remaining = Math.max(0, (organization.uploadReservedBytes || 0) - reservation.reservedBytes);
+        transaction.update(organizationRef, { uploadReservedBytes: remaining });
+        transaction.delete(reservationRef);
+      }
+      transaction.update(sessionRef, { status: 'failed', objectCompleted: false, failureMessage, updatedAt: new Date().toISOString() });
+      return remaining;
     });
     const cached = this.organizations.get(organizationId);
     if (cached && updatedReserved !== undefined) this.organizations.set(organizationId, { ...cached, uploadReservedBytes: updatedReserved });

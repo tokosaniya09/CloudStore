@@ -9,7 +9,7 @@ import {
   AlertTriangle,
   Info,
 } from 'lucide-react';
-import { apiClient } from '../api/client.ts';
+import { apiClient, getUploadErrorMessage } from '../api/client.ts';
 
 const CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_PARTS = 10_000;
@@ -80,7 +80,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     setStatus('idle');
     setProgress(0);
     setErrorMessage(null);
-    const chunks = Math.max(1, Math.ceil(selectedFile.size / CHUNK_SIZE));
+    const chunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
     setTotalChunks(chunks);
     completedPartsRef.current = [];
     uploadIdRef.current = null;
@@ -104,8 +104,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     });
 
     if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed initiating upload');
+      throw new Error(await getUploadErrorMessage(res, 'Failed initiating upload'));
     }
 
     const data = await res.json();
@@ -116,8 +115,12 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
 
   // Step 2: Upload Chunk Parts in Parallel or Sequentially
   const uploadChunks = async (fileToUpload: File) => {
-    const totalParts = Math.max(1, Math.ceil(fileToUpload.size / CHUNK_SIZE));
+    const totalParts = Math.ceil(fileToUpload.size / CHUNK_SIZE);
     if (totalParts > MAX_PARTS) throw new Error('File is too large for multipart upload.');
+    if (totalParts === 0) {
+      setProgress(100);
+      return;
+    }
     startTimeRef.current = Date.now();
 
     for (let partNumber = completedPartsRef.current.length + 1; partNumber <= totalParts; partNumber++) {
@@ -139,7 +142,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
         }),
       });
 
-      if (!urlRes.ok) throw new Error(`Failed getting upload URL for part ${partNumber}`);
+      if (!urlRes.ok) throw new Error(await getUploadErrorMessage(urlRes, `Failed getting upload URL for part ${partNumber}`));
       const { url } = await urlRes.json();
 
       // Post Chunk directly to S3 Presigned URL or backend storage endpoint
@@ -205,8 +208,7 @@ export const ChunkedUploader: React.FC<ChunkedUploaderProps> = ({
     });
 
     if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Failed completing assembly');
+      throw new Error(await getUploadErrorMessage(res, 'Failed completing assembly'));
     }
 
     setStatus('success');

@@ -18,6 +18,8 @@ import { adminFirestore } from './lib/firebase-admin.ts';
 import { randomUUID } from 'crypto';
 import { requireOrganizationMembership } from './middleware/organization.middleware.ts';
 import { requireFilePermission } from './middleware/file-permission.middleware.ts';
+import { UploadError, uploadErrorResponse } from './services/upload-errors.ts';
+import { cleanupExpiredUploads as runUploadCleanup } from './services/upload-cleanup.service.ts';
 
 async function startServer() {
   await db.init();
@@ -55,49 +57,30 @@ async function startServer() {
     next();
   };
   const uploadSessions = adminFirestore.collection('uploadSessions');
-  const cleanupExpiredUploads = async (): Promise<{ expired: number; skipped: number }> => {
-    const now = new Date();
-    const snapshot = await uploadSessions.get();
-    let expired = 0;
-    let skipped = 0;
-    for (const document of snapshot.docs) {
-      const session = document.data() as UploadSession;
-      if (!['active', 'failed', 'completing'].includes(session.status) || !session.expiresAt || Date.parse(session.expiresAt) > now.getTime()) continue;
-      const claimed = await adminFirestore.runTransaction(async (transaction) => {
-        const current = await transaction.get(document.ref);
-        if (!current.exists || !['active', 'failed', 'completing'].includes(current.data()?.status)
-          || !current.data()?.expiresAt || Date.parse(current.data()!.expiresAt) > now.getTime()) return false;
-        transaction.update(document.ref, { status: 'aborting', updatedAt: now.toISOString(), cleanupStartedAt: now.toISOString() });
-        return true;
-      });
-      if (!claimed) { skipped++; continue; }
-      try {
-        await s3StorageService.abortMultipartUpload(session.storageKey, session.s3UploadId);
-        if (session.status === 'completing') await s3StorageService.deleteObject(session.storageKey);
-        await db.releaseUploadQuota(session.organizationId, session.sessionId);
-        await document.ref.update({ status: 'expired', updatedAt: new Date().toISOString(), expiredAt: new Date().toISOString() });
-        expired++;
-      } catch (error) {
-        console.error(`Could not clean up expired upload ${session.sessionId}:`, error);
-        await document.ref.update({ status: 'failed', updatedAt: new Date().toISOString(), failureMessage: 'Expired upload cleanup failed.' });
-      }
-    }
-    return { expired, skipped };
-  };
+  const cleanupExpiredUploads = () => runUploadCleanup({
+    firestore: adminFirestore, uploadSessions, db, s3: s3StorageService, fileService, sharing: sharingService,
+    authorizeTarget: (userId, organizationId, folderId) => authorizeUploadTarget(userId, organizationId, folderId),
+  });
 
-  app.post('/api/v1/maintenance/uploads/cleanup', async (req, res) => {
+  app.post('/api/v1/maintenance/uploads/cleanup', requireFirebaseAuth, async (req, res) => {
     const actor = db.users.get(req.authenticatedUser!.uid);
     if (actor?.systemRole !== 'ADMIN') return res.status(403).json({ error: 'System administrator required.' });
     try {
       res.json(await cleanupExpiredUploads());
     } catch (error) {
       console.error('Expired upload cleanup failed:', error);
-      res.status(500).json({ error: 'Could not clean up expired uploads.' });
+      const response = uploadErrorResponse(error);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
-  const authorizeUploadTarget = async (userId: string, organizationId: string, folderId: string | null): Promise<boolean> => {
+  const authorizeUploadTarget = async (userId: string, organizationId: string, folderId: string | null, targetFileId?: string | null): Promise<boolean> => {
     if (!db.organizations.has(organizationId)) return false;
+    if (targetFileId) {
+      const file = db.files.get(targetFileId);
+      if (!file || file.organizationId !== organizationId || file.isDeleted) return false;
+      return ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, targetFileId)) || '');
+    }
     if (folderId) {
       const folder = db.folders.get(folderId);
       if (!folder || folder.organizationId !== organizationId || folder.isDeleted) return false;
@@ -118,7 +101,7 @@ async function startServer() {
       || typeof session.s3UploadId !== 'string' || session.s3UploadId.length < 1 || session.s3UploadId.length > 2048
       || typeof session.storageKey !== 'string'
       || !session.storageKey.startsWith(`orgs/${session.organizationId}/folders/${expectedFolderPath}/`)
-      || session.storageKey.includes('..')) {
+      || session.storageKey.split('/').includes('..')) {
       res.status(400).json({ error: 'Upload session metadata is invalid.' });
       return;
     }
@@ -128,11 +111,27 @@ async function startServer() {
     }
     if (recheckTarget) {
       try {
-        const authorized = await authorizeUploadTarget(req.authenticatedUser!.uid, session.organizationId, session.folderId || null);
+        if (session.targetFileId) {
+          const target = await adminFirestore.collection('files').doc(session.targetFileId).get();
+          if (!target.exists || target.data()?.isDeleted || target.data()?.organizationId !== session.organizationId) {
+            res.status(404).json({ error: 'Upload target file not found.' });
+            return;
+          }
+        } else if (session.folderId) {
+          const target = await adminFirestore.collection('folders').doc(session.folderId).get();
+          if (!target.exists || target.data()?.isDeleted || target.data()?.organizationId !== session.organizationId) {
+            res.status(404).json({ error: 'Upload destination folder not found.' });
+            return;
+          }
+        } else {
+          const target = await adminFirestore.collection('organizations').doc(session.organizationId).get();
+          if (!target.exists) { res.status(404).json({ error: 'Upload organization not found.' }); return; }
+        }
+        const authorized = await authorizeUploadTarget(req.authenticatedUser!.uid, session.organizationId, session.folderId || null, session.targetFileId);
         if (!authorized) { res.status(403).json({ error: 'Upload destination permission required.' }); return; }
       } catch (error) {
         console.error('Upload destination authorization failed:', error);
-        res.status(500).json({ error: 'Could not verify upload destination permission.' });
+        res.status(503).json({ error: 'Could not verify upload destination permission.' });
         return;
       }
     }
@@ -254,13 +253,21 @@ async function startServer() {
     }
   });
 
-  const requireOrganizationOwner: express.RequestHandler = (req, res, next) => {
-    const organization = db.organizations.get(req.params.id);
-    if (!organization) return res.status(404).json({ error: 'Organization not found.' });
-    if (organization.ownerId !== req.authenticatedUser?.uid) {
-      return res.status(403).json({ error: 'Only the organization owner can manage root permissions.' });
+  const requireOrganizationOwner: express.RequestHandler = async (req, res, next) => {
+    try {
+      if (typeof req.params.id !== 'string' || !req.params.id.trim() || req.params.id.includes('/')) {
+        return res.status(400).json({ error: 'Organization ID is invalid.' });
+      }
+      const snapshot = await adminFirestore.collection('organizations').doc(req.params.id).get();
+      if (!snapshot.exists) return res.status(404).json({ error: 'Organization not found.' });
+      if (snapshot.data()?.ownerId !== req.authenticatedUser?.uid) {
+        return res.status(403).json({ error: 'Only the organization owner can manage root permissions.' });
+      }
+      next();
+    } catch (error) {
+      console.error('Authoritative organization owner lookup failed:', error);
+      res.status(503).json({ error: 'Could not verify organization ownership.' });
     }
-    next();
   };
 
   app.get('/api/v1/orgs/:id/root-permissions', requireOrganizationOwner, async (req, res) => {
@@ -276,15 +283,14 @@ async function startServer() {
   app.post('/api/v1/orgs/:id/root-permissions', requireOrganizationOwner, async (req, res) => {
     try {
       const { granteeType, granteeId, permissionLevel } = req.body ?? {};
-      const previous = await sharingService.listOrganizationRootPermissions(req.params.id);
-      const existed = previous.some((permission) => permission.granteeType === granteeType && permission.granteeId === granteeId);
       const permission = await sharingService.grantOrganizationRootPermission(
-        req.params.id, granteeType, granteeId, permissionLevel, req.authenticatedUser!.uid);
-      await db.saveAuditLog({ id: randomUUID(), actorId: req.authenticatedUser!.uid, action: existed ? 'ROOT_PERMISSION_UPDATED' : 'ROOT_PERMISSION_GRANTED', resourceType: 'ORG', resourceId: req.params.id, details: { permissionId: permission.id, granteeType, granteeId, permissionLevel }, ipAddress: req.ip, createdAt: new Date().toISOString() });
+        req.params.id, granteeType, granteeId, permissionLevel, req.authenticatedUser!.uid,
+        { id: randomUUID(), actorId: req.authenticatedUser!.uid, action: 'ROOT_PERMISSION_GRANTED', resourceType: 'ORG', resourceId: req.params.id,
+          details: { permissionId: `${req.params.id}_${granteeType}_${granteeId}`, granteeType, granteeId, permissionLevel }, ipAddress: req.ip, createdAt: new Date().toISOString() });
       res.status(201).json(permission);
     } catch (error) {
       if (error instanceof RootPermissionError) {
-        const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'DUPLICATE' ? 409 : 404;
+        const status = error.code === 'INVALID_INPUT' ? 400 : error.code === 'DUPLICATE' ? 409 : error.code === 'FORBIDDEN' ? 403 : 404;
         return res.status(status).json({ error: error.message });
       }
       console.error('Root permission grant failed:', error);
@@ -294,11 +300,15 @@ async function startServer() {
 
   app.delete('/api/v1/orgs/:id/root-permissions/:permissionId', requireOrganizationOwner, async (req, res) => {
     try {
-      await sharingService.revokeOrganizationRootPermission(req.params.id, req.params.permissionId);
-      await db.saveAuditLog({ id: randomUUID(), actorId: req.authenticatedUser!.uid, action: 'ROOT_PERMISSION_REVOKED', resourceType: 'ORG', resourceId: req.params.id, details: { permissionId: req.params.permissionId }, ipAddress: req.ip, createdAt: new Date().toISOString() });
+      await sharingService.revokeOrganizationRootPermission(req.params.id, req.params.permissionId,
+        { id: randomUUID(), actorId: req.authenticatedUser!.uid, action: 'ROOT_PERMISSION_REVOKED', resourceType: 'ORG', resourceId: req.params.id,
+          details: { permissionId: req.params.permissionId }, ipAddress: req.ip, createdAt: new Date().toISOString() });
       res.json({ status: 'revoked' });
     } catch (error) {
-      if (error instanceof RootPermissionError) return res.status(404).json({ error: error.message });
+      if (error instanceof RootPermissionError) {
+        const status = error.code === 'FORBIDDEN' ? 403 : error.code === 'INVALID_INPUT' ? 400 : 404;
+        return res.status(status).json({ error: error.message });
+      }
       console.error('Root permission revocation failed:', error);
       return res.status(500).json({ error: 'Could not revoke root permission.' });
     }
@@ -358,25 +368,47 @@ async function startServer() {
   // 4. S3 Direct Upload & File Management Routes
   // Upload Initiate
   app.post(['/api/v1/files/upload-init', '/api/upload/initiate'], async (req, res) => {
+    let createdUpload: { key: string; uploadId: string } | undefined;
     try {
-      const { fileName, contentType, folderId, orgId } = req.body;
+      const { fileName, contentType, folderId, orgId, size } = req.body ?? {};
+      if (typeof fileName !== 'string' || !fileName.trim() || (contentType !== undefined && typeof contentType !== 'string')
+        || !Number.isSafeInteger(size) || size < 0 || (folderId !== null && folderId !== undefined && typeof folderId !== 'string')) {
+        throw new UploadError('INVALID', 'Upload metadata is invalid.');
+      }
       const actorUserId = req.authenticatedUser!.uid;
       let actualOrgId: string;
       if (folderId) {
         const folder = db.folders.get(folderId);
         if (!folder || folder.isDeleted) return res.status(404).json({ error: 'Folder not found.' });
         actualOrgId = folder.organizationId;
-        if (!await authorizeUploadTarget(actorUserId, actualOrgId, folderId)) return res.status(403).json({ error: 'Upload destination permission required.' });
+        const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
+          && candidate.folderId === folderId && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+        const targetAllowed = existing
+          ? ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(actorUserId, existing.id)) || '')
+          : await authorizeUploadTarget(actorUserId, actualOrgId, folderId);
+        if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       } else {
         actualOrgId = orgId;
-        if (typeof actualOrgId !== 'string' || !db.organizations.has(actualOrgId)) return res.status(404).json({ error: 'Organization not found.' });
-        if (!await authorizeUploadTarget(actorUserId, actualOrgId, null)) return res.status(403).json({ error: 'Organization root permission required.' });
+        if (typeof actualOrgId !== 'string' || !db.organizations.has(actualOrgId)) throw new UploadError('NOT_FOUND', 'Organization not found.');
+        const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
+          && candidate.folderId === null && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+        const targetAllowed = existing
+          ? ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(actorUserId, existing.id)) || '')
+          : await authorizeUploadTarget(actorUserId, actualOrgId, null);
+        if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       }
       const s3Key = s3StorageService.buildS3StorageKey(actualOrgId, folderId || null, fileName);
       const initData = await s3StorageService.initiateMultipartUpload(s3Key, contentType || 'application/octet-stream');
+      createdUpload = { key: initData.key, uploadId: initData.uploadId };
       const sessionId = randomUUID();
       const createdAt = new Date().toISOString();
-      await uploadSessions.doc(sessionId).create({ sessionId, ownerUid: req.authenticatedUser!.uid, organizationId: actualOrgId, folderId: folderId || null, s3UploadId: initData.uploadId, storageKey: s3Key, status: 'active', createdAt, updatedAt: createdAt, expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString() });
+      const target = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
+        && candidate.folderId === (folderId || null) && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
+      await uploadSessions.doc(sessionId).create({ sessionId, ownerUid: req.authenticatedUser!.uid, organizationId: actualOrgId,
+        folderId: folderId || null, s3UploadId: initData.uploadId, storageKey: s3Key, status: 'active', expectedSize: size,
+        targetFileId: target?.id || null, baseVersionNumber: target?.currentVersionNumber ?? null,
+        baseFileSize: target?.sizeBytes ?? null, createdAt, updatedAt: createdAt,
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString() });
       res.json({
         sessionId,
         uploadId: initData.uploadId,
@@ -384,7 +416,13 @@ async function startServer() {
         s3Key,
       });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      if (createdUpload) {
+        try { await s3StorageService.abortMultipartUpload(createdUpload.key, createdUpload.uploadId); }
+        catch (cleanupError) { console.error('Could not abort multipart upload after initialization failure:', cleanupError); }
+      }
+      console.error('Upload initiation failed:', err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
@@ -402,7 +440,9 @@ async function startServer() {
       if (!s3StorageService.isUsingAwsS3()) presign.url += `&sessionId=${encodeURIComponent(resolved.sessionId)}`;
       res.json(presign);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      console.error('Upload part presigning failed:', err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
@@ -418,7 +458,9 @@ async function startServer() {
       localStorageManager.saveChunk(uploadId, partNumber, buf);
       res.json({ status: 'ok', partNumber });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      console.error('Upload chunk handling failed:', err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
@@ -432,7 +474,9 @@ async function startServer() {
       localStorageManager.saveFileBuffer(key, buf);
       res.json({ status: 'ok', key });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      console.error('Upload binary handling failed:', err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
@@ -493,7 +537,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
-      if (!buf || buf.length === 0) return res.status(404).json({ error: 'File content unavailable.' });
+      if (!buf) return res.status(404).json({ error: 'File content unavailable.' });
       res.setHeader('Content-Type', mimeType);
       res.send(buf);
     } catch (error) {
@@ -516,60 +560,87 @@ async function startServer() {
   // Complete Upload
   app.post(['/api/v1/files/upload-complete', '/api/upload/complete'], async (req, res) => {
     let claimedSessionId: string | undefined;
+    let completionClaimId: string | undefined;
     try {
-      const resolved = await resolveUpload(req, res, ['active']); if (!resolved) return;
+      const resolved = await resolveUpload(req, res, ['active', 'recovery_required']); if (!resolved) return;
       if (req.body.key !== resolved.session.storageKey || req.body.uploadId !== resolved.session.s3UploadId) return res.status(400).json({ error: 'Upload identifiers do not match session.' });
-      if (!Array.isArray(req.body.parts) || req.body.parts.length < 1 || req.body.parts.length > 10_000
+      const fileName = req.body.fileName;
+      const expectedSize = req.body.size;
+      const mimeType = req.body.mimeType;
+      const extension = req.body.extension;
+      if (typeof fileName !== 'string' || !fileName.trim() || !Number.isSafeInteger(expectedSize) || expectedSize < 0
+        || typeof mimeType !== 'string' || !mimeType || typeof extension !== 'string' || !extension
+        || (resolved.session.expectedSize !== undefined && expectedSize !== resolved.session.expectedSize)) {
+        throw new UploadError('INVALID', 'Upload completion metadata is invalid or does not match the initiated upload.');
+      }
+      if (!Array.isArray(req.body.parts) || req.body.parts.length < (expectedSize === 0 ? 0 : 1) || req.body.parts.length > 10_000
         || req.body.parts.some((part: any, index: number) => !Number.isInteger(part?.PartNumber)
           || part.PartNumber !== index + 1 || typeof part.ETag !== 'string' || !part.ETag.trim() || part.ETag.length > 1024)) {
         return res.status(400).json({ error: 'Multipart completion parts are invalid.' });
       }
+      claimedSessionId = resolved.sessionId;
+      completionClaimId = randomUUID();
       await adminFirestore.runTransaction(async (transaction) => {
         const ref = uploadSessions.doc(resolved.sessionId);
         const current = await transaction.get(ref);
-        if (!current.exists || current.data()?.status !== 'active'
+        const currentData = current.data() as UploadSession | undefined;
+        if (!current.exists || !['active', 'recovery_required'].includes(currentData?.status || '')
           || current.data()?.ownerUid !== req.authenticatedUser!.uid
           || current.data()?.organizationId !== resolved.session.organizationId
           || current.data()?.folderId !== resolved.session.folderId
           || current.data()?.storageKey !== resolved.session.storageKey
           || current.data()?.s3UploadId !== resolved.session.s3UploadId) {
-          throw new Error('Upload session is no longer available for completion.');
+          throw new UploadError('CONFLICT', 'Upload session is no longer available for completion.');
         }
-        transaction.update(ref, { status: 'completing', completionStartedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+        const metadata = { fileName, extension, mimeType, expectedSize };
+        if (currentData?.completionMetadata && JSON.stringify(currentData.completionMetadata) !== JSON.stringify(metadata)) {
+          throw new UploadError('CONFLICT', 'Upload completion metadata cannot be changed during recovery.');
+        }
+        transaction.update(ref, { status: 'completing', completionClaimId, completionMetadata: metadata,
+          completionStartedAt: new Date().toISOString(), completionLeaseExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(), updatedAt: new Date().toISOString() });
       });
-      claimedSessionId = resolved.sessionId;
       const actorUserId = req.authenticatedUser!.uid;
-      const { fileName, size, mimeType, extension, parts } = req.body;
 
       const existingFile = Array.from(db.files.values()).find((candidate) =>
-        candidate.organizationId === resolved.session.organizationId
-        && candidate.folderId === (resolved.session.folderId || null)
-        && candidate.name.toLowerCase() === String(fileName || 'uploaded_file').toLowerCase()
+        candidate.id === resolved.session.targetFileId
         && !candidate.isDeleted);
       if (existingFile && !['EDIT', 'OWNER'].includes(
         (await sharingService.getEffectivePermission(actorUserId, existingFile.id)) || '')) {
-        throw new Error('Edit permission on the existing file is required to create a new version.');
+        throw new UploadError('FORBIDDEN', 'Edit permission on the existing file is required to create a new version.');
       }
 
       const file = await fileService.completeFileUpload(actorUserId, {
         reservationId: resolved.sessionId,
         uploadId: resolved.session.s3UploadId,
         s3Key: resolved.session.storageKey,
-        fileName: fileName || 'uploaded_file',
-        extension: extension || (fileName ? fileName.split('.').pop() : 'dat'),
-        mimeType: mimeType || 'application/octet-stream',
-        sizeBytes: Number(size) || 1024,
+        fileName,
+        extension,
+        mimeType,
+        sizeBytes: expectedSize,
         folderId: resolved.session.folderId || null,
         orgId: resolved.session.organizationId,
-        parts: parts || [],
+        parts: req.body.parts,
+        baseFileSize: resolved.session.baseFileSize,
+        objectAlreadyCompleted: resolved.session.objectCompleted === true,
       });
 
       res.status(201).json({ status: 'completed', file });
     } catch (err: any) {
       if (claimedSessionId) {
-        await uploadSessions.doc(claimedSessionId).update({ status: 'failed', failureAt: new Date().toISOString(), updatedAt: new Date().toISOString(), failureMessage: String(err?.message || 'Completion failed') });
+        try {
+          const ref = uploadSessions.doc(claimedSessionId);
+          const current = await ref.get();
+          if (current.exists && current.data()?.status === 'completing'
+            && current.data()?.completionClaimId === completionClaimId) {
+            const code = err instanceof UploadError ? err.code : undefined;
+            const terminal = code === 'INVALID' || code === 'FORBIDDEN' || code === 'CONFLICT' || code === 'QUOTA' || code === 'NOT_FOUND';
+            await ref.update({ status: terminal ? 'failed' : 'recovery_required', failureAt: new Date().toISOString(), updatedAt: new Date().toISOString(), failureMessage: 'Upload finalization requires retry or cleanup.' });
+          }
+        } catch (stateError) { console.error(`Could not save completion recovery state for ${claimedSessionId}:`, stateError); }
       }
-      res.status(400).json({ error: err.message });
+      console.error(`Upload completion failed${claimedSessionId ? ` for session ${claimedSessionId}` : ''}:`, err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
     }
   });
 
@@ -581,13 +652,27 @@ async function startServer() {
         const ref = uploadSessions.doc(resolved.sessionId);
         const current = await transaction.get(ref);
         if (!current.exists || current.data()?.status !== 'active'
-          || current.data()?.ownerUid !== req.authenticatedUser!.uid) throw new Error('Upload session is no longer active.');
-        transaction.update(ref, { status: 'aborting', updatedAt: new Date().toISOString() });
+          || current.data()?.ownerUid !== req.authenticatedUser!.uid) throw new UploadError('CONFLICT', 'Upload session is no longer active.');
+        transaction.update(ref, { status: 'aborting', abortStartedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
       });
       await s3StorageService.abortMultipartUpload(resolved.session.storageKey, resolved.session.s3UploadId);
       await uploadSessions.doc(resolved.sessionId).update({ status: 'aborted', abortedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
       res.json({ status: 'aborted', message: 'Multipart upload aborted' });
-    } catch (err: any) { res.status(409).json({ error: err.message }); }
+    } catch (err: any) {
+      const sessionId = String(req.body?.sessionId || '');
+      if (/^[0-9a-f-]{36}$/i.test(sessionId)) {
+        try {
+          const ref = uploadSessions.doc(sessionId);
+          const current = await ref.get();
+          if (current.exists && current.data()?.status === 'aborting') {
+            await ref.update({ status: 'failed', updatedAt: new Date().toISOString(), failureMessage: 'Upload abort requires retry.' });
+          }
+        } catch (stateError) { console.error(`Could not save abort recovery state for ${sessionId}:`, stateError); }
+      }
+      console.error('Upload abort failed:', err);
+      const response = uploadErrorResponse(err);
+      res.status(response.status).json({ error: response.message });
+    }
   });
 
   // Search Files
@@ -847,6 +932,14 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CloudStore Enterprise Server running on http://0.0.0.0:${PORT}`);
   });
+
+  // The deployment runs this Express process as a long-lived service. Each instance
+  // may invoke cleanup; the Firestore transaction claim makes the work distributed-safe.
+  const cleanupTimer = setInterval(() => {
+    cleanupExpiredUploads().catch((error) => console.error('Scheduled upload cleanup failed:', error));
+  }, 6 * 60 * 60 * 1000);
+  cleanupTimer.unref();
+  cleanupExpiredUploads().catch((error) => console.error('Startup upload cleanup failed:', error));
 }
 
 startServer().catch((error) => {
