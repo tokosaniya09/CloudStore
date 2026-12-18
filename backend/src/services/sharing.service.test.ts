@@ -27,6 +27,8 @@ const db = {
     if (failQuotaReservation) throw new UploadError('QUOTA', 'Organization storage quota exceeded.');
   },
   async markUploadObjectCompleted() { uploadOrder.push('object-verified'); },
+  async ownsUploadCompletionClaim() { return true; },
+  async beginUploadObjectCompensation() { return true; },
   async renewUploadCompletionLease() {},
   async setUploadSessionState(_sessionId: string, status: string) { uploadOrder.push(`state:${status}`); },
   async failUploadAndReleaseQuota(_orgId: string, _sessionId: string) { uploadOrder.push('release', 'state:failed'); },
@@ -233,7 +235,7 @@ test('organization owners can grant and revoke root permissions through the serv
 test('upload completion verifies object size before quota reservation and metadata commit', async () => {
   db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
   const completed = await fileService.completeFileUpload('alice', {
-    reservationId: 'session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
+    reservationId: 'session', completionClaimId: 'claim-session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
     fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 20,
     folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
   });
@@ -246,7 +248,7 @@ test('client declarations smaller or larger than the object are rejected and com
   for (const declaredSize of [19, 21]) {
     uploadOrder.length = 0;
     await assert.rejects(() => fileService.completeFileUpload('alice', {
-      reservationId: `session-${declaredSize}`, uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
+      reservationId: `session-${declaredSize}`, completionClaimId: `claim-${declaredSize}`, uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
       fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: declaredSize,
       folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
     }), /does not match/);
@@ -258,7 +260,7 @@ test('zero-byte uploads retain a size of zero', async () => {
   db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
   actualObjectSize = 0;
   const completed = await fileService.completeFileUpload('alice', {
-    reservationId: 'zero-session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/empty',
+    reservationId: 'zero-session', completionClaimId: 'claim-zero', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/empty',
     fileName: 'empty.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 0,
     folderId: null, orgId: 'org', parts: [],
   });
@@ -270,7 +272,7 @@ test('quota is checked after measuring the object and quota rejection compensate
   db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
   failQuotaReservation = true;
   await assert.rejects(() => fileService.completeFileUpload('alice', {
-    reservationId: 'quota-session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/large',
+    reservationId: 'quota-session', completionClaimId: 'claim-quota', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/large',
     fileName: 'large.bin', extension: 'bin', mimeType: 'application/octet-stream', sizeBytes: 20,
     folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
   }), /quota exceeded/i);
@@ -282,7 +284,7 @@ test('failed object compensation returns a retryable error and retains its quota
   failObjectDelete = true;
   failMetadataConflict = true;
   await assert.rejects(() => fileService.completeFileUpload('alice', {
-    reservationId: 'delete-failure-session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/large',
+    reservationId: 'delete-failure-session', completionClaimId: 'claim-delete-failure', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/large',
     fileName: 'large.bin', extension: 'bin', mimeType: 'application/octet-stream', sizeBytes: 20,
     folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
   }), (error: { code?: string }) => error.code === 'UNAVAILABLE');
@@ -293,7 +295,7 @@ test('metadata persistence failure preserves the completed object and quota rese
   db.organizations.set('org', { id: 'org', name: 'Test', ownerId: 'owner', storageQuotaBytes: 1000, storageUsedBytes: 0, createdAt: '', updatedAt: '' });
   failMetadataCommit = true;
   await assert.rejects(() => fileService.completeFileUpload('alice', {
-    reservationId: 'retry-session', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
+    reservationId: 'retry-session', completionClaimId: 'claim-retry', uploadId: 's3-upload', s3Key: 'orgs/org/folders/root/key',
     fileName: 'report.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 20,
     folderId: null, orgId: 'org', parts: [{ PartNumber: 1, ETag: 'etag' }],
   }), /Firestore metadata failure/);

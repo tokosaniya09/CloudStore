@@ -15,6 +15,8 @@ let beforeTransaction: (() => void) | undefined;
 let authorizedTarget: (string | null | undefined)[] = [];
 let targetAuthorization = true;
 let onAuthorize: (() => void) | undefined;
+let onDelete: (() => Promise<void>) | undefined;
+let onAbort: (() => Promise<void>) | undefined;
 
 const makeSession = (sessionId: string, overrides: Partial<UploadSession> = {}) => ({
   sessionId, ownerUid: 'owner', organizationId: 'org', folderId: null,
@@ -54,7 +56,11 @@ const dependencies = () => {
   return {
     firestore,
     uploadSessions,
-    db: { async finishUploadCleanup(_org: string, sessionId: string, leaseId: string, claimId: string, status: string, details: Record<string, unknown>) {
+    db: { async beginUploadObjectCompensation(sessionId: string, claimId: string) {
+      const session = sessions.get(sessionId);
+      if (!session || session.cleanupClaimId !== claimId || session.status === 'completed') return false;
+      session.status = 'compensating'; session.cleanupOperation = 'delete_object'; return true;
+    }, async finishUploadCleanup(_org: string, sessionId: string, leaseId: string, claimId: string, status: string, details: Record<string, unknown>) {
       const session = sessions.get(sessionId);
       if (!session || session.cleanupLeaseId !== leaseId || session.cleanupClaimId !== claimId || session.status === 'completed') return false;
       Object.assign(session, details, { status, cleanupLeaseId: null, cleanupLeaseExpiresAt: null, cleanupClaimId: null });
@@ -68,9 +74,10 @@ const dependencies = () => {
       },
       async abortMultipartUpload() {
         abortCalls++;
+        await onAbort?.();
         if (abortFailureCount > 0) { abortFailureCount--; throw new Error('temporary S3 failure'); }
       },
-      async deleteObject() { deleteCalls++; return true; },
+      async deleteObject() { deleteCalls++; await onDelete?.(); objectPresent = false; return true; },
     },
     fileService: {
       async completeFileUpload(_ownerId: string, request: { reservationId: string }) {
@@ -90,6 +97,7 @@ beforeEach(() => {
   abortFailureCount = 0; objectPresent = false; beforeTransaction = undefined;
   authorizedTarget = []; targetAuthorization = true;
   onAuthorize = undefined;
+  onDelete = undefined; onAbort = undefined;
 });
 test('expired active sessions abort and release quota once; repeated cleanup is idempotent', async () => {
   sessions.set('active', makeSession('active'));
@@ -230,5 +238,51 @@ test('missing completed objects abort idempotently; already-aborted S3 sessions 
   assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
     { expired: 1, skipped: 0, failed: 0 });
   assert.equal(abortCalls, 1);
+  assert.equal(releaseCalls, 1);
+});
+
+test('lease loss immediately before S3 deletion prevents the request', async () => {
+  objectPresent = true; targetAuthorization = false;
+  sessions.set('before-delete', makeSession('before-delete', { status: 'recovery_required', objectCompleted: true }));
+  onAuthorize = () => Object.assign(sessions.get('before-delete')!, { cleanupLeaseId: 'replacement', cleanupClaimId: 'replacement-claim' });
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 1, failed: 0 });
+  assert.equal(deleteCalls, 0);
+});
+
+test('in-flight delete outcome remains recoverable and replacement claim owns persisted state', async () => {
+  objectPresent = true; targetAuthorization = false;
+  sessions.set('during-delete', makeSession('during-delete', { status: 'recovery_required', objectCompleted: true }));
+  onDelete = async () => { Object.assign(sessions.get('during-delete')!, { cleanupLeaseId: 'replacement', cleanupClaimId: 'replacement-claim', cleanupLeaseExpiresAt: '2026-01-02T00:00:00.000Z' }); };
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 1, failed: 0 });
+  assert.equal(sessions.get('during-delete')?.cleanupClaimId, 'replacement-claim');
+  assert.equal(sessions.get('during-delete')?.status, 'compensating');
+  assert.equal(releaseCalls, 0);
+});
+
+test('successful delete before worker crash is safely retried and reservation released once', async () => {
+  objectPresent = true; targetAuthorization = false;
+  sessions.set('delete-crash', makeSession('delete-crash', { status: 'compensating', cleanupOperation: 'delete_object', objectCompleted: true,
+    nextRetryAt: '2025-12-31T00:00:00.000Z', cleanupAttemptCount: 1 }));
+  onDelete = async () => { objectPresent = false; throw new Error('worker lost response after S3 applied delete'); };
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 0, failed: 1 });
+  onDelete = undefined;
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:02:00.000Z')),
+    { expired: 1, skipped: 0, failed: 0 });
+  assert.equal(deleteCalls, 2);
+  assert.equal(releaseCalls, 1);
+});
+
+test('successful abort with lost response retries idempotently and releases quota once', async () => {
+  sessions.set('abort-crash', makeSession('abort-crash'));
+  onAbort = async () => { throw new Error('worker lost response after S3 applied abort'); };
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:00:00.000Z')),
+    { expired: 0, skipped: 0, failed: 1 });
+  onAbort = undefined;
+  assert.deepEqual(await cleanupExpiredUploads(dependencies(), new Date('2026-01-01T00:02:00.000Z')),
+    { expired: 1, skipped: 0, failed: 0 });
+  assert.equal(abortCalls, 2);
   assert.equal(releaseCalls, 1);
 });

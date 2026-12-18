@@ -220,11 +220,11 @@ export class S3StorageService {
     return { uploadId, key: s3Key };
   }
 
-  public async abortMultipartUpload(s3Key: string, uploadId: string): Promise<void> {
+  public async abortMultipartUpload(s3Key: string, uploadId: string, signal?: AbortSignal): Promise<void> {
     if (this.isUsingAwsS3() && this.s3Client) {
       const { AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3');
       try {
-        await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }));
+        await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }), { abortSignal: signal });
       } catch (error) {
         if (error && typeof error === 'object' && 'name' in error && error.name === 'NoSuchUpload') return;
         throw error;
@@ -261,7 +261,8 @@ export class S3StorageService {
   public async completeMultipartUpload(
     s3Key: string,
     uploadId: string,
-    parts: { PartNumber: number; ETag: string }[]
+    parts: { PartNumber: number; ETag: string }[],
+    signal?: AbortSignal,
   ): Promise<boolean> {
     if (this.isUsingAwsS3() && this.s3Client) {
       const completedParts: CompletedPart[] = parts.map((p) => ({
@@ -278,7 +279,7 @@ export class S3StorageService {
         },
       });
 
-      await this.s3Client.send(command);
+      await this.s3Client.send(command, { abortSignal: signal });
       return true;
     }
 
@@ -300,10 +301,10 @@ export class S3StorageService {
     return true;
   }
 
-  public async getObjectMetadata(s3Key: string): Promise<{ contentLength: number }> {
+  public async getObjectMetadata(s3Key: string, signal?: AbortSignal): Promise<{ contentLength: number }> {
     if (this.isUsingAwsS3() && this.s3Client) {
       let result;
-      try { result = await this.s3Client.send(new HeadObjectCommand({ Bucket: this.bucketName, Key: s3Key })); }
+      try { result = await this.s3Client.send(new HeadObjectCommand({ Bucket: this.bucketName, Key: s3Key }), { abortSignal: signal }); }
       catch (error) {
         const details = error as { name?: string; $metadata?: { httpStatusCode?: number } };
         if (details.name === 'NotFound' || details.name === 'NoSuchKey' || details.$metadata?.httpStatusCode === 404) {
@@ -320,13 +321,13 @@ export class S3StorageService {
   }
 
   // Delete Object from Storage
-  public async deleteObject(s3Key: string): Promise<boolean> {
+  public async deleteObject(s3Key: string, signal?: AbortSignal): Promise<boolean> {
     if (this.isUsingAwsS3() && this.s3Client) {
       const command = new DeleteObjectCommand({
         Bucket: this.bucketName,
         Key: s3Key,
       });
-      await this.s3Client.send(command);
+      await this.s3Client.send(command, { abortSignal: signal });
       return true;
     }
     localStorageManager.removeFileBuffer(s3Key);

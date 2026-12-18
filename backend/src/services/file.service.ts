@@ -16,18 +16,24 @@ export class FileService {
 
     let objectCompleted = req.objectAlreadyCompleted === true;
     let leaseHeartbeat: NodeJS.Timeout | undefined;
+    let leaseLost = false;
+    const operationController = new AbortController();
+    const operationSignal = () => AbortSignal.any([operationController.signal, AbortSignal.timeout(60_000)]);
     try {
       await db.renewUploadCompletionLease(req.reservationId, req.completionClaimId);
       leaseHeartbeat = setInterval(() => {
-        db.renewUploadCompletionLease(req.reservationId, req.completionClaimId).catch((error) =>
-          console.error(`Could not renew completion lease for ${req.reservationId}:`, error));
+        db.renewUploadCompletionLease(req.reservationId, req.completionClaimId).catch((error) => {
+          leaseLost = true;
+          operationController.abort(error);
+          console.error(`Could not renew completion lease for ${req.reservationId}:`, error);
+        });
       }, 5 * 60 * 1000);
       leaseHeartbeat.unref();
       if (!objectCompleted && req.uploadId) {
         try {
           const completed = req.sizeBytes === 0 && (req.parts || []).length === 0
             ? await s3StorageService.completeEmptyUpload(req.s3Key, req.uploadId)
-            : await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts || []);
+            : await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts || [], operationSignal());
           if (!completed) throw new UploadError('UNAVAILABLE', 'Storage did not confirm multipart completion.');
           objectCompleted = true;
         } catch (completeError) {
@@ -35,7 +41,7 @@ export class FileService {
           // The generated key is unique to this session, so a successful HEAD is safe
           // evidence to continue with metadata finalization.
           try {
-            await s3StorageService.getObjectMetadata(req.s3Key);
+            await s3StorageService.getObjectMetadata(req.s3Key, operationSignal());
             objectCompleted = true;
           } catch {
             throw completeError;
@@ -48,7 +54,8 @@ export class FileService {
       // If multipart completion succeeded but the response was lost, recovery retries
       // reach this point after the handler marks the session recoverable. A missing
       // object remains an infrastructure error and is not treated as a successful file.
-      const metadata = await s3StorageService.getObjectMetadata(req.s3Key);
+      if (leaseLost) throw new UploadError('CONFLICT', 'Upload completion lease renewal failed.');
+      const metadata = await s3StorageService.getObjectMetadata(req.s3Key, operationSignal());
       const actualSize = metadata.contentLength;
       if (!Number.isSafeInteger(actualSize) || actualSize < 0) throw new UploadError('UNAVAILABLE', 'Completed object size could not be verified.');
       await db.markUploadObjectCompleted(req.reservationId, actualSize, req.completionClaimId);
@@ -68,13 +75,16 @@ export class FileService {
       });
       return finalized.file;
     } catch (error) {
-      if (req.completionClaimId && !await db.ownsUploadCompletionClaim(req.reservationId, req.completionClaimId)) {
+      if (!await db.ownsUploadCompletionClaim(req.reservationId, req.completionClaimId)) {
         throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
       }
       const permanent = error instanceof UploadError && ['INVALID', 'NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'QUOTA'].includes(error.code);
       if (objectCompleted && permanent) {
         try {
-          await s3StorageService.deleteObject(req.s3Key);
+          if (!await db.beginUploadObjectCompensation(req.reservationId, req.completionClaimId)) {
+            throw new UploadError('CONFLICT', 'Upload compensation claim could not be acquired.');
+          }
+          await s3StorageService.deleteObject(req.s3Key, operationSignal());
           await db.failUploadAndReleaseQuota(req.orgId, req.reservationId,
             error instanceof Error ? error.message : 'Upload finalization failed.', req.completionClaimId);
         } catch (cleanupError) {
