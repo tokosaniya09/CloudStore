@@ -48,7 +48,9 @@ export async function cleanupExpiredUploads(
       ? Date.parse(session.completionLeaseExpiresAt) <= now.getTime()
       : Boolean(session.completionStartedAt && Number.isFinite(Date.parse(session.completionStartedAt))
         && now.getTime() - Date.parse(session.completionStartedAt) >= 60 * 60 * 1000);
-    const staleCompletion = session.status === 'completing' && completionLeaseExpired;
+    // A completion request may have reached S3 even after its Firestore lease expires.
+    // Reconcile the object and retry completion; never race it with AbortMultipartUpload.
+    const staleCompletion = false;
     const abandonedCleanup = Boolean(session.cleanupLeaseId && session.cleanupLeaseExpiresAt
       && Date.parse(session.cleanupLeaseExpiresAt) <= now.getTime() && CLEANUP_ELIGIBLE.has(session.status)
       && session.cleanupOutcome !== 'permanent_failure' && (session.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS);
@@ -68,7 +70,7 @@ export async function cleanupExpiredUploads(
         ? Date.parse(currentSession.completionLeaseExpiresAt) <= now.getTime()
         : Boolean(currentSession?.completionStartedAt && Number.isFinite(Date.parse(currentSession.completionStartedAt))
           && now.getTime() - Date.parse(currentSession.completionStartedAt) >= 60 * 60 * 1000);
-      const currentCompletionStale = currentSession?.status === 'completing' && currentLeaseExpired;
+      const currentCompletionStale = false;
       const currentCleanupAbandoned = Boolean(currentSession?.cleanupLeaseId && currentSession.cleanupLeaseExpiresAt
         && Date.parse(currentSession.cleanupLeaseExpiresAt) <= now.getTime() && CLEANUP_ELIGIBLE.has(currentSession.status)
         && currentSession.cleanupOutcome !== 'permanent_failure' && (currentSession.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS);
@@ -79,11 +81,12 @@ export async function cleanupExpiredUploads(
         && (!currentSession?.nextRetryAt || Date.parse(currentSession.nextRetryAt) <= now.getTime());
       const currentAttemptsRemain = (currentSession?.cleanupAttemptCount || 0) < MAX_CLEANUP_ATTEMPTS
         && currentSession?.cleanupOutcome !== 'permanent_failure';
-      if (!current.exists || !(currentRetryDue || (currentAttemptsRemain && ['active', 'aborting'].includes(currentSession?.status || '') && currentExpired)
+      if (!current.exists || currentSession?.status === 'completing' || !(currentRetryDue || (currentAttemptsRemain && ['active', 'aborting'].includes(currentSession?.status || '') && currentExpired)
         || (currentAttemptsRemain && currentCompletionStale && currentExpired) || currentCleanupAbandoned)) return false;
       if (currentSession?.cleanupLeaseExpiresAt && Date.parse(currentSession.cleanupLeaseExpiresAt) > now.getTime()) return false;
       if (currentSession?.status === 'aborting' && currentSession.abortStartedAt
         && now.getTime() - Date.parse(currentSession.abortStartedAt) < 15 * 60 * 1000) return false;
+      if (currentSession?.cleanupOperation === 'abort_multipart' && currentSession.status !== 'aborting') return false;
       const nextStatus = currentSession?.status === 'compensating' || currentSession?.cleanupOperation === 'delete_object'
         ? 'compensating' : currentSession?.objectCompleted ? 'completing' : 'aborting';
       const attempt = (currentSession?.cleanupAttemptCount || 0) + 1;
@@ -149,6 +152,12 @@ export async function cleanupExpiredUploads(
           if (!began || !await leaseIsCurrentAndUncommitted()) { skipped++; continue; }
           await s3.abortMultipartUpload(claimedSession.storageKey, claimedSession.s3UploadId, operationSignal());
           if (leaseLost) { skipped++; continue; }
+          // NoSuchUpload and lost responses are ambiguous. Verify no object exists;
+          // if HEAD is unavailable or finds an object, retain the reservation for recovery.
+          try { await s3.getObjectMetadata(claimedSession.storageKey, operationSignal());
+            await persist({ status: 'recovery_required', cleanupOperation: 'reconcile', cleanupOutcome: 'ambiguous_abort', nextRetryAt: retryAt(now, claimedSession.cleanupAttemptCount || 1) });
+            skipped++; continue;
+          } catch (error) { if (!(error instanceof UploadError && error.code === 'CONFLICT')) throw error; }
           const finalized = await db.finishUploadCleanup(claimedSession.organizationId, claimedSession.sessionId, leaseId,
             claimedSession.cleanupClaimId!, 'expired', { expiredAt: new Date().toISOString(), cleanupOutcome: 'multipart_aborted' });
           if (!finalized) { skipped++; continue; }

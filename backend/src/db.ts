@@ -432,6 +432,9 @@ export class DatabaseStore {
 			if (!reservationSnapshot.exists || !['completing', 'recovery_required'].includes(session.status)) {
 				throw new UploadError('CONFLICT', 'Upload completion state is invalid.');
 			}
+			if (session.cleanupLeaseId || session.cleanupOperation === 'abort_multipart' || session.cleanupOperation === 'delete_object') {
+				throw new UploadError('CONFLICT', 'Upload cleanup has claimed this session.');
+			}
 			if (!Number.isSafeInteger(input.actualSize) || input.actualSize < 0
 				|| session.sessionId !== reservationId || session.organizationId !== orgId
 				|| session.storageKey !== input.s3Key || session.ownerUid !== input.ownerId

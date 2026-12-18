@@ -226,7 +226,10 @@ export class S3StorageService {
       try {
         await this.s3Client.send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: s3Key, UploadId: uploadId }), { abortSignal: signal });
       } catch (error) {
-        if (error && typeof error === 'object' && 'name' in error && error.name === 'NoSuchUpload') return;
+        if (error && typeof error === 'object' && 'name' in error && error.name === 'NoSuchUpload') {
+          // NoSuchUpload is ambiguous: completion may have consumed the upload ID.
+          throw new UploadError('UNAVAILABLE', 'Multipart upload outcome is uncertain; reconcile the object before cleanup.');
+        }
         throw error;
       }
     }
@@ -289,15 +292,15 @@ export class S3StorageService {
   }
 
   /** Store a legitimate empty file without asking S3 to complete a zero-part MPU. */
-  public async completeEmptyUpload(s3Key: string, uploadId: string): Promise<boolean> {
-    // An empty object is a normal PutObject. Retire the unused multipart session first;
-    // if the put response is lost, the caller can safely recover by checking object metadata.
-    await this.abortMultipartUpload(s3Key, uploadId);
+  public async completeEmptyUpload(s3Key: string, uploadId: string, signal?: AbortSignal): Promise<boolean> {
+    // Put the object first. Aborting first permits cleanup to mistake NoSuchUpload
+    // for an absent object while this completion is still in progress.
     if (this.isUsingAwsS3() && this.s3Client) {
-      await this.s3Client.send(new PutObjectCommand({ Bucket: this.bucketName, Key: s3Key, Body: Buffer.alloc(0) }));
+      await this.s3Client.send(new PutObjectCommand({ Bucket: this.bucketName, Key: s3Key, Body: Buffer.alloc(0) }), { abortSignal: signal });
     } else {
       localStorageManager.saveFileBuffer(s3Key, Buffer.alloc(0));
     }
+    try { await this.abortMultipartUpload(s3Key, uploadId, signal); } catch { /* orphan MPU is safe for lifecycle cleanup */ }
     return true;
   }
 

@@ -32,7 +32,7 @@ export class FileService {
       if (!objectCompleted && req.uploadId) {
         try {
           const completed = req.sizeBytes === 0 && (req.parts || []).length === 0
-            ? await s3StorageService.completeEmptyUpload(req.s3Key, req.uploadId)
+            ? await s3StorageService.completeEmptyUpload(req.s3Key, req.uploadId, operationSignal())
             : await s3StorageService.completeMultipartUpload(req.s3Key, req.uploadId, req.parts || [], operationSignal());
           if (!completed) throw new UploadError('UNAVAILABLE', 'Storage did not confirm multipart completion.');
           objectCompleted = true;
@@ -78,22 +78,10 @@ export class FileService {
       if (!await db.ownsUploadCompletionClaim(req.reservationId, req.completionClaimId)) {
         throw new UploadError('CONFLICT', 'Upload completion claim is no longer active.');
       }
-      const permanent = error instanceof UploadError && ['INVALID', 'NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'QUOTA'].includes(error.code);
-      if (objectCompleted && permanent) {
-        try {
-          if (!await db.beginUploadObjectCompensation(req.reservationId, req.completionClaimId)) {
-            throw new UploadError('CONFLICT', 'Upload compensation claim could not be acquired.');
-          }
-          await s3StorageService.deleteObject(req.s3Key, operationSignal());
-          await db.failUploadAndReleaseQuota(req.orgId, req.reservationId,
-            error instanceof Error ? error.message : 'Upload finalization failed.', req.completionClaimId);
-        } catch (cleanupError) {
-          console.error(`Upload compensation failed for session ${req.reservationId}:`, cleanupError);
-          throw new UploadError('UNAVAILABLE', 'Upload finalization requires recovery.');
-        }
-      }
+      // Once an object may exist, never delete it from this request path. A stale or
+      // ambiguous completion must be reconciled by the durable cleanup worker.
       // Infrastructure errors retain the object/session for a safe metadata retry.
-      if (objectCompleted && !permanent) {
+      if (objectCompleted) {
         try {
           await db.setUploadSessionState(req.reservationId, 'recovery_required', {
             objectCompleted: true, failureMessage: 'Metadata finalization requires retry.',
