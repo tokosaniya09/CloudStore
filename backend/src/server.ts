@@ -58,8 +58,8 @@ async function startServer() {
   };
   const uploadSessions = adminFirestore.collection('uploadSessions');
   const cleanupExpiredUploads = () => runUploadCleanup({
-    firestore: adminFirestore, uploadSessions, db, s3: s3StorageService, fileService, sharing: sharingService,
-    authorizeTarget: (userId, organizationId, folderId) => authorizeUploadTarget(userId, organizationId, folderId),
+    firestore: adminFirestore, uploadSessions, db, s3: s3StorageService, fileService,
+    authorizeTarget: (userId, organizationId, folderId, targetFileId) => authorizeUploadTarget(userId, organizationId, folderId, targetFileId),
   });
 
   app.post('/api/v1/maintenance/uploads/cleanup', requireFirebaseAuth, async (req, res) => {
@@ -605,12 +605,11 @@ async function startServer() {
       });
       const actorUserId = req.authenticatedUser!.uid;
 
-      const existingFile = Array.from(db.files.values()).find((candidate) =>
-        candidate.id === resolved.session.targetFileId
-        && !candidate.isDeleted);
-      if (existingFile && !['EDIT', 'OWNER'].includes(
-        (await sharingService.getEffectivePermission(actorUserId, existingFile.id)) || '')) {
-        throw new UploadError('FORBIDDEN', 'Edit permission on the existing file is required to create a new version.');
+      // Recheck both the existing file and its persisted destination immediately
+      // before finalization; recovery and ordinary completion use the same policy.
+      if (!await authorizeUploadTarget(actorUserId, resolved.session.organizationId,
+        resolved.session.folderId || null, resolved.session.targetFileId)) {
+        throw new UploadError('FORBIDDEN', 'Upload target and destination permission is required.');
       }
 
       const file = await fileService.completeFileUpload(actorUserId, {

@@ -2,7 +2,6 @@ import type { UploadSession } from '../types.js';
 import type { DatabaseStore } from '../db.js';
 import type { FileService } from './file.service.ts';
 import type { S3StorageService } from './s3.service.ts';
-import type { SharingService } from './sharing.service.ts';
 import { UploadError } from './upload-errors.ts';
 
 export interface UploadCleanupDependencies {
@@ -11,8 +10,7 @@ export interface UploadCleanupDependencies {
   db: Pick<DatabaseStore, 'releaseUploadQuota'>;
   s3: Pick<S3StorageService, 'getObjectMetadata' | 'abortMultipartUpload' | 'deleteObject'>;
   fileService: Pick<FileService, 'completeFileUpload'>;
-  sharing: Pick<SharingService, 'getEffectivePermission'>;
-  authorizeTarget: (userId: string, organizationId: string, folderId: string | null) => Promise<boolean>;
+  authorizeTarget: (userId: string, organizationId: string, folderId: string | null, targetFileId?: string | null) => Promise<boolean>;
 }
 
 /**
@@ -24,7 +22,7 @@ export async function cleanupExpiredUploads(
   dependencies: UploadCleanupDependencies,
   now = new Date(),
 ): Promise<{ expired: number; skipped: number; failed: number }> {
-  const { firestore, uploadSessions, db, s3, fileService, sharing, authorizeTarget } = dependencies;
+  const { firestore, uploadSessions, db, s3, fileService, authorizeTarget } = dependencies;
   const snapshot = await uploadSessions.get();
   let expired = 0;
   let skipped = 0;
@@ -73,12 +71,8 @@ export async function cleanupExpiredUploads(
       }
       if (claimedSession.objectCompleted) {
         const metadata = claimedSession.completionMetadata;
-        const targetPermission = claimedSession.targetFileId
-          ? await sharing.getEffectivePermission(claimedSession.ownerUid, claimedSession.targetFileId)
-          : null;
-        const stillAuthorized = claimedSession.targetFileId
-          ? ['EDIT', 'OWNER'].includes(targetPermission || '')
-          : await authorizeTarget(claimedSession.ownerUid, claimedSession.organizationId, claimedSession.folderId || null);
+        const stillAuthorized = await authorizeTarget(claimedSession.ownerUid, claimedSession.organizationId,
+          claimedSession.folderId || null, claimedSession.targetFileId);
         if (metadata && stillAuthorized) {
           await fileService.completeFileUpload(claimedSession.ownerUid, {
             reservationId: claimedSession.sessionId, uploadId: claimedSession.s3UploadId,
