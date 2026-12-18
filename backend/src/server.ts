@@ -76,17 +76,21 @@ async function startServer() {
 
   const authorizeUploadTarget = async (userId: string, organizationId: string, folderId: string | null, targetFileId?: string | null): Promise<boolean> => {
     if (!db.organizations.has(organizationId)) return false;
+    let fileAllowed = true;
     if (targetFileId) {
       const file = db.files.get(targetFileId);
       if (!file || file.organizationId !== organizationId || file.isDeleted) return false;
-      return ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, targetFileId)) || '');
+      fileAllowed = ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, targetFileId)) || '');
     }
+    let destinationAllowed: boolean;
     if (folderId) {
       const folder = db.folders.get(folderId);
       if (!folder || folder.organizationId !== organizationId || folder.isDeleted) return false;
-      return ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, undefined, folderId)) || '');
+      destinationAllowed = ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(userId, undefined, folderId)) || '');
+    } else {
+      destinationAllowed = await sharingService.hasOrganizationRootPermission(userId, organizationId, 'EDIT');
     }
-    return sharingService.hasOrganizationRootPermission(userId, organizationId, 'EDIT');
+    return fileAllowed && destinationAllowed;
   };
   const resolveUpload = async (req: Request, res: Response, states: UploadSession['status'][], recheckTarget = true) => {
     const sessionId = String(req.body?.sessionId || req.query.sessionId || '');
@@ -383,18 +387,14 @@ async function startServer() {
         actualOrgId = folder.organizationId;
         const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
           && candidate.folderId === folderId && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
-        const targetAllowed = existing
-          ? ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(actorUserId, existing.id)) || '')
-          : await authorizeUploadTarget(actorUserId, actualOrgId, folderId);
+        const targetAllowed = await authorizeUploadTarget(actorUserId, actualOrgId, folderId, existing?.id);
         if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       } else {
         actualOrgId = orgId;
         if (typeof actualOrgId !== 'string' || !db.organizations.has(actualOrgId)) throw new UploadError('NOT_FOUND', 'Organization not found.');
         const existing = Array.from(db.files.values()).find((candidate) => candidate.organizationId === actualOrgId
           && candidate.folderId === null && candidate.name.toLowerCase() === fileName.toLowerCase() && !candidate.isDeleted);
-        const targetAllowed = existing
-          ? ['EDIT', 'OWNER'].includes((await sharingService.getEffectivePermission(actorUserId, existing.id)) || '')
-          : await authorizeUploadTarget(actorUserId, actualOrgId, null);
+        const targetAllowed = await authorizeUploadTarget(actorUserId, actualOrgId, null, existing?.id);
         if (!targetAllowed) throw new UploadError('FORBIDDEN', 'Upload destination permission required.');
       }
       const s3Key = s3StorageService.buildS3StorageKey(actualOrgId, folderId || null, fileName);
@@ -547,7 +547,11 @@ async function startServer() {
   });
 
   // Clear All Demo Data Endpoint
-  app.post('/api/v1/data/clear', async (req, res) => {
+  app.post('/api/v1/data/clear', requireFirebaseAuth, async (req, res) => {
+    if (process.env.NODE_ENV !== 'development') return res.status(404).json({ error: 'Not found.' });
+    if (db.users.get(req.authenticatedUser!.uid)?.systemRole !== 'ADMIN') {
+      return res.status(403).json({ error: 'System administrator required.' });
+    }
     try {
       await db.clearAllData();
       localStorageManager.clearAll();
